@@ -3,6 +3,36 @@ export interface ReviewRequirement { id: string; text: string }
 export interface ReviewCheck { id: string; evidence_ids: string[] }
 export interface ReviewGroup { id: string; requirement_ids: string[]; evidence_ids: string[]; evidence_partition?: boolean }
 
+interface ReviewCheckDetail extends ReviewCheck {
+  detail: string;
+  current_evidence_ids: string[];
+  historical_evidence_ids: string[];
+  constraint_audit: boolean;
+  coverage_scope?: string;
+}
+
+/** Project a single review phase after partitioning. References always point to a complete row in this phase. */
+export function reviewCheckPayload(checks: ReviewCheckDetail[]) {
+  const original = { checks };
+  if (checks.length < 4) return original;
+  const firstByEvidence = new Map<string, string>();
+  const projected = checks.map(check => {
+    const { evidence_ids, current_evidence_ids, historical_evidence_ids, ...requirement } = check;
+    if (!evidence_ids.length) return check;
+    const key = JSON.stringify([evidence_ids, current_evidence_ids, historical_evidence_ids]);
+    const first = firstByEvidence.get(key);
+    if (first !== undefined) return { ...requirement, same_evidence_as: first };
+    firstByEvidence.set(key, check.id);
+    return check;
+  });
+  const compact = {
+    check_reference_rule: "For same_evidence_as, copy only evidence_ids, current_evidence_ids and historical_evidence_ids from the named check in this phase. Assess each requirement separately.",
+    checks: projected,
+  };
+  const saved = Buffer.byteLength(JSON.stringify(original)) - Buffer.byteLength(JSON.stringify(compact));
+  return saved >= 512 ? compact : original;
+}
+
 /** Small reviews stay single-pass. Partition large ones by shared evidence and risk,
  * then require an additional global independent verdict over the complete request. */
 export function standardReviewGroups(requirements: ReviewRequirement[], checks: ReviewCheck[],

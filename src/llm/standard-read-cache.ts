@@ -25,7 +25,7 @@ function numberedRead(content: string) {
 }
 
 export function hasGroupedSource(args: Record<string, unknown>): boolean {
-  return args.ranges !== undefined || args.match_context !== undefined;
+  return args.ranges !== undefined || args.match_context !== undefined || args.symbols !== undefined;
 }
 
 function groupedRead(result: string) {

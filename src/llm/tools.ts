@@ -145,6 +145,9 @@ export function getSubAgentToolDefinitions(options: { preciseEditing?: boolean }
                 items: { type: "array", items: { type: "integer", minimum: 1 }, minItems: 2, maxItems: 2 },
                 description: "Inclusive line pairs. If the result gives next_ranges, pass its remaining ranges as pairs in the next call." },
               outline: { type: "boolean", description: "JS/TS declaration names and ranges." },
+              symbols: { type: "array", minItems: 1, maxItems: MAX_READ_RANGES,
+                items: { type: "string", minLength: 1, maxLength: 256 },
+                description: "Use alone for exact JS/TS declarations with JSDoc. Use outline names like Factory.resolve or a unique short name. Continue with ranges from next_ranges." },
               match: { anyOf: [{ type: "string", minLength: 1, maxLength: 256 },
                 { type: "array", items: { type: "string", minLength: 1, maxLength: 256 }, minItems: 1, maxItems: MAX_SOURCE_LITERALS }],
                 description: "Any case-sensitive literal or outline substring. Continue at next_start_line." },
@@ -282,7 +285,7 @@ export async function executeTool(
         break;
       case "read_file":
         result = args.start_line !== undefined || args.end_line !== undefined || args.ranges !== undefined || args.match !== undefined ||
-          args.match_context !== undefined || args.outline === true || args.full_output === true
+          args.match_context !== undefined || args.outline === true || args.symbols !== undefined || args.full_output === true
           ? readFileRange(path.resolve(base, String(args.path ?? "")), args)
           : readFile(String(args.path ?? ""), base);
         break;

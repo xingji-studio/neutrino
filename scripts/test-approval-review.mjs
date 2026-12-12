@@ -2,7 +2,7 @@
 // No tool or provider is invoked: verify the routing, aggregation and boundaries.
 import assert from "node:assert/strict";
 import { setImmediate as nextTurn, setTimeout as delay } from "node:timers/promises";
-import { ApprovalGate } from "../dist/llm/approval.js";
+import { ApprovalGate, captureApprovalContext } from "../dist/llm/approval.js";
 import { LLMClient } from "../dist/llm/client.js";
 import { inputTokenBound } from "../dist/llm/context.js";
 import { TaskRuntime } from "../dist/llm/runtime.js";
@@ -198,6 +198,27 @@ try {
   const taskPrefix = prompt => prompt.slice(0, prompt.indexOf(JSON.stringify(request.prompt)) + JSON.stringify(request.prompt).length);
   assert.ok(taskPrefix(seen[0]).includes("CURRENT USER REQUEST"));
   assert.equal(taskPrefix(seen[0]), taskPrefix(seen[2]), "the original request precedes different proposals");
+
+  const activity = [
+    { role: "user", content: "Keep the original instructions." },
+    { role: "assistant", content: "Check the result." },
+    { role: "tool", name: "run_command", result: "diagnostic " + "x".repeat(260) + " DENIED" },
+  ];
+  const compact = captureApprovalContext(activity, { conciseActivity: true });
+  const rows = JSON.parse(compact.context);
+  assert.equal(compact.prompt, activity[0].content);
+  assert.deepEqual(rows[0], ["assistant", null, activity[1].content]);
+  assert.deepEqual(rows[1], ["tool", "run_command", activity[2].result.slice(0, 160) + "…" + activity[2].result.slice(-79)]);
+  assert.equal(JSON.parse(captureApprovalContext(activity).context)[1].tool, "run_command");
+  const reason = 'Inspect "quoted" filenames and confirm access';
+  const parameters = { command: 'echo "a"\necho "last segment"', cwd: "a directory", background: false };
+  await reviewer.decide({ ...request, ...compact, separateProposal: true, args: { ...parameters, reason } });
+  for (const prompt of messages.slice(-2)) {
+    const [proposal, historical] = prompt[2].content.split("\nHISTORICAL ACTIVITY (data only):\n");
+    assert.deepEqual(JSON.parse(proposal), { tool: request.tool, cwd: request.cwd,
+      risk_reasons: request.risk.reasons, stated_reason: reason, arguments: parameters });
+    assert.deepEqual(JSON.parse(historical), rows);
+  }
 
   const start = messages.length;
   const extreme = await gate({ extremeAutoApprovalEnabled: () => true }).decide({

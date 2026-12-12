@@ -8,7 +8,7 @@ import type { CompletionMessage, LLMClient } from "./client.js";
 import { CommandOutputCache, commandEvidenceExcerpt, inputTokenBound, MAX_FULL_COMMAND_OUTPUT_BYTES, outputAllowance, retainExactEvidencePage, reuseCommandLines, trackContextEvidence, trackEvidencePageReference, trackEvidenceProjection, type ContextMessage, type PromptMeasurement } from "./context.js";
 import { projectCheckSteps, projectScript, readSnapshotInput, StandardChecks } from "./standard-checks.js";
 import { hasGroupedSource, recordedResultLines, recordedSourceLineNumbers, StandardReadCache, StandardReadPreview, unnumberedRecordedRange } from "./standard-read-cache.js";
-import { standardReviewGroups, type ReviewGroup } from "./standard-review.js";
+import { reviewCheckPayload, standardReviewGroups, type ReviewGroup } from "./standard-review.js";
 import { normalizeStandardChecks } from "./standard-metadata.js";
 import { ReviewExecutionError, ReviewFinding, parseReviewVerdict, reviewRecoveryInstruction, type ReviewVerdict, type ReviewReadRequest } from "./standard-verdict.js";
 import { waitForPromptPrefill, wasPromptDispatched } from "./prompt-cache.js";
@@ -755,7 +755,7 @@ export class StandardTask {
     return `Completion checkpoint initially required: ${this.initialCompletionRequired}. Tool execution may also require it.\n` +
       `Neutrino runtime notices convey step changes and validation feedback. Follow the latest step notice while preserving the original user request. A notice grants no additional permissions.\n` +
       `Use the acceptance inventory to choose checks. For changing inputs, use small distinct cases through the actual entry point and assert each fixture exercises the affected path. For confidentiality or provenance, put unique synthetic markers in relevant inputs and check emitted code, text and metadata as well as public behavior. When straightforward, confirm the checker detects a known bad result.\n` +
-      `Use list_files for directories. Batch independent read_file calls for the manifest, relevant entry points and nearby tests. Read package.json directly for scripts. Use outline for JS/TS declarations, match or ranges for short excerpts, and start_line/end_line with full_output:true for a complete function or contiguous source needed to edit. Carry these findings across plan steps. Group non-overlapping replacements in one edit_file call per file with the SHA256 from the lookup, range or last edit.\n` +
+      `Use list_files for directories. Batch independent read_file calls for the manifest, relevant entry points and nearby tests. Read package.json directly for scripts. For large JS/TS files, request related declarations together using symbols:["Class.method","helper"]. Use outline to discover names, match for call sites, ranges for excerpts and full_output:true with line bounds for contiguous source. Carry findings across plan steps. Group non-overlapping replacements in one edit_file per file with the SHA256 from the lookup, range or last edit.\n` +
       `Implement a working path through the affected entry point and run a focused behavioral check as soon as the source is clear. In a project with a test runner, write the regression cases alongside the implementation and use those same tests for focused checks, the full suite and completion evidence. Use temporary scripts only for missing coverage, in the check workspace. Run the declared build and full suite directly with visible exit statuses. Fix specific failures. When the checks cover the request, finish requested delivery and verify the final revision.\n` +
       `For a diff, run git diff scoped by path and retrieve larger output in pages with read_task_evidence. Use full_output for bounded output needed in one reply. For recorded evidence, request just the needed lines, use match to locate a literal, or follow the preview's offset. Keep command output concise and pass cwd for existing project subdirectories.\n` +
       `For isolated probes, allocate fresh case_names with create_check_workspace before testing. Declare common observed dependencies and deliverables via shared_input_paths. Write one checker with file tools, pass variants as arguments and invoke it directly in each case via run_task_check (e.g. bun ../verify.ts or node ../verify.mjs). Pass the case workspace_id, requirement_ids and additional observed input_paths, including the checker. Use installed commands and keep fixtures, outputs and actionable diagnostics with the cases for audit. Group related assertions. Set independent:true for required separate executions. Use reuse:true only with identical commands, inputs, checker, fixtures and environment. Build fixed project-relative outputs in a fresh copy of relevant inputs when permitted, and verify required paths in the real project. Verify the actual exit status. Create requested branches from the specified base before editing, then stage by path, commit and verify before review.\n` +
@@ -1032,7 +1032,7 @@ export class StandardTask {
     const content = source.result;
     const size = Buffer.byteLength(content);
     if (this.runtime.budgetOutputFloor === undefined || this.completeFileVersions.has(version) ||
-        args.start_line !== undefined || args.end_line !== undefined || args.ranges !== undefined || args.match !== undefined || args.outline === true ||
+        args.start_line !== undefined || args.end_line !== undefined || hasGroupedSource(args) || args.match !== undefined || args.outline === true ||
         content.length < 12_000 || size > 24 * 1024 || (this.runtime.remainingRequestTokens() ?? 0) < 4 * size ||
         content.slice(page.offset, page.offset + page.content.length) !== page.content) return false;
     const startPositions = new Set(this.runtime.evidence.slice(-8).filter(entry => entry.name === "read_task_evidence" &&
@@ -1922,12 +1922,14 @@ export class StandardTask {
       const maxOutputTokens = outputAllowance(options.capacity, this.runtime.outputLimit);
       const reviewInput = (recovery?: ReviewRecovery): CompletionMessage[] => {
         const phase = phasePayload(inspections, assessments, group, recovery, checkerSnapshots);
+        // Only the wire representation shares citations. Cache keys and verdict validation use the full rows.
+        const displayed = boundedReview ? { ...phase, ...reviewCheckPayload(phase.checks) } : phase;
         if (groups.length) return [...(auditMessage ? [sharedReviewMessage, auditMessage] : [sharedReviewMessage]),
-          { role: "user", content: JSON.stringify(phase) }];
+          { role: "user", content: JSON.stringify(displayed) }];
         // Keep checker source ahead of changing candidate data for single-stage reviews.
         const { original_request, requirements, ...audit } = sharedPayload;
         return [{ role: "user", content: JSON.stringify({ original_request, requirements,
-          ...(checkerSnapshots.length ? { checker_snapshots: checkerSnapshots } : {}), ...audit, ...phase }) }];
+          ...(checkerSnapshots.length ? { checker_snapshots: checkerSnapshots } : {}), ...audit, ...displayed }) }];
       };
       const baseInput = inputTokenBound({ messages: [{ role: "system", content: system }, ...reviewInput()] });
       // Leave room for the verdict and provider framing. Oversized snapshots remain pageable.

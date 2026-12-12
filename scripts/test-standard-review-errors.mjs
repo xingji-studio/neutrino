@@ -16,7 +16,7 @@ const { StandardTask } = await import('../dist/llm/standard.js');
 const { executeTool } = await import('../dist/llm/tools.js');
 const { assessToolCall } = await import('../dist/llm/risk.js');
 const { parseReviewVerdict } = await import('../dist/llm/standard-verdict.js');
-const { standardReviewGroups } = await import('../dist/llm/standard-review.js');
+const { reviewCheckPayload, standardReviewGroups } = await import('../dist/llm/standard-review.js');
 const accept = { accepted: true, unresolved: [], reason: 'The actual local oracle and captured inputs cover the request.' };
 const run = (r, name, args) => r.tool(name, args, () => executeTool(name, args, r.cwd));
 const options = fn => ({ capacity: 1_000_000, createClient: () => ({ outcome: { status: 'completed' },
@@ -288,6 +288,57 @@ try {
   }, 'Verify the delivered numeric answer and its accompanying report.',
   { executionMode: 'standard', budgetScope: 'task', reviewReserve: 500_000 });
   console.log('PASS budgeted review keeps exact source text and version bindings with an unchanged review prefix and lossless ledger');
+
+  await fixture('shared-review-citations', async ({ r, t, id, dir }) => {
+    fs.appendFileSync(path.join(dir, 'value.json'), '\n');
+    await run(r, 'run_command', { command: 'node verify.cjs' });
+    const current = r.evidence.at(-1).id;
+    const args = argsFor(t, [id, current]);
+    for (const check of args.checks) check.detail = 'Actual numeric assertion for ' + check.requirement_id;
+    args.checks[6].evidence_ids = [current, id];
+    args.checks[7].evidence_ids = [];
+    const original = structuredClone(args);
+    const denied = r.recordTool('run_command', { command: 'node unavailable.cjs' }, 'Denied check', 'denied');
+    const invalid = structuredClone(args);
+    invalid.checks[3].evidence_ids = [id, current, denied.id];
+    const blocked = await t.finish(invalid, options(() => { throw new Error('Denied proof must block dispatch'); }));
+    assert.equal(blocked.outcome, 'metadata_error');
+    assert.equal(t.state.reviewRequests, 0);
+
+    let requests = 0;
+    const review = options(data => {
+      requests++;
+      assert.match(data.check_reference_rule, /same_evidence_as.*current_evidence_ids.*historical_evidence_ids/);
+      assert.equal(data.checks.length, args.checks.length);
+      assert.ok(data.failed_or_denied_history.some(item => item.id === denied.id && item.status === 'denied'));
+      const rows = data.checks.map(({ same_evidence_as, ...row }, index) => {
+        const expected = args.checks[index];
+        assert.equal(row.id, expected.requirement_id);
+        assert.equal(row.detail, expected.detail);
+        assert.equal(row.constraint_audit, index === 7);
+        const source = same_evidence_as ? data.checks.find(item => item.id === same_evidence_as) : row;
+        assert.equal(same_evidence_as, index > 0 && index < 6 ? 'r1' : undefined);
+        assert.deepEqual(source.evidence_ids, expected.evidence_ids);
+        assert.deepEqual(source.current_evidence_ids, index === 7 ? [] : [current]);
+        assert.deepEqual(source.historical_evidence_ids, index === 7 ? [] : [id]);
+        return { ...row, evidence_ids: source.evidence_ids, current_evidence_ids: source.current_evidence_ids,
+          historical_evidence_ids: source.historical_evidence_ids };
+      });
+      assert.deepEqual(reviewCheckPayload(rows.slice(0, 2)), { checks: rows.slice(0, 2) });
+      assert.deepEqual(reviewCheckPayload(rows.slice(0, 4)), { checks: rows.slice(0, 4) }, 'small net savings retain full rows');
+      const mixed = [...rows, { ...rows[0], id: 'r9', current_evidence_ids: [id], historical_evidence_ids: [current] }];
+      assert.deepEqual(reviewCheckPayload(mixed).checks.at(-1), mixed.at(-1), 'freshness is part of the key');
+      return requests === 1 ? { accepted: false, unresolved: ['Review r3 independently.'], reason: 'r3 still needs review.' } : accept;
+    });
+    const rejected = await t.finish(args, review);
+    assert.equal(rejected.outcome, 'rejected', rejected.feedback);
+    assert.equal((await t.finish(args, review)).completed, true);
+    assert.equal(requests, 2);
+    assert.deepEqual(args, original);
+    assert.ok(t.state.requirements.slice(0, 7).every(item => item.evidence_ids.length === 1 && item.evidence_ids[0] === current));
+  }, [...Array.from({ length: 7 }, (_, i) => 'Verify the numeric answer for case ' + (i + 1) + '.'),
+    'Do not use online solutions.'].join('\n\n'), { executionMode: 'standard', budgetScope: 'task', reviewReserve: 500_000 });
+  console.log('PASS repeated citations retain per-requirement details, exact order, freshness, denials and independent verdicts');
 
   await fixture('review-project-script-evidence', async ({ r, t, dir }) => {
     const filename = path.join(dir, 'package.json');

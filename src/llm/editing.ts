@@ -9,6 +9,7 @@ export function fileHash(content: string | Buffer): string {
 
 export const MAX_READ_RANGES = 8;
 export const MAX_GROUPED_READ_LINES = 128;
+const MAX_DECLARATION_LINES = 256;
 export const MAX_MATCH_CONTEXT = 12;
 export const MAX_SOURCE_LITERALS = 8;
 export const MAX_EXACT_FILE_OUTPUT_BYTES = 16 * 1024;
@@ -51,7 +52,8 @@ function splitGroupedRanges(ranges: LineRange[], count: number): [LineRange[], L
   return [selected, remaining];
 }
 
-function readGroupedRanges(file: string, bytes: Buffer, lines: string[], input: unknown): string {
+function readGroupedRanges(file: string, bytes: Buffer, lines: string[], input: unknown,
+    lineLimit = MAX_GROUPED_READ_LINES, byteLimit = MAX_GROUPED_READ_BYTES): string {
   if (!Array.isArray(input) || input.length < 1 || input.length > MAX_READ_RANGES) {
     throw new Error(`ranges must contain 1 to ${MAX_READ_RANGES} line ranges`);
   }
@@ -71,7 +73,7 @@ function readGroupedRanges(file: string, bytes: Buffer, lines: string[], input: 
     else merged.push(range);
   }
   const sha256 = fileHash(bytes);
-  const [possible] = splitGroupedRanges(merged, MAX_GROUPED_READ_LINES);
+  const [possible] = splitGroupedRanges(merged, lineLimit);
   const rowBytes = [0];
   for (const { start, end } of possible) {
     for (let line = start; line <= end; line++) {
@@ -82,11 +84,11 @@ function readGroupedRanges(file: string, bytes: Buffer, lines: string[], input: 
   for (let size = rowBytes.length - 1; size > 0; size--) {
     const [selected, remaining] = splitGroupedRanges(merged, size);
     const next = remaining.length ? `next_ranges=${groupedBounds(remaining)}` : undefined;
-    if (rowBytes[size] + Buffer.byteLength(groupedHeader(file, sha256, lines.length, selected, next)) <= MAX_GROUPED_READ_BYTES) {
+    if (rowBytes[size] + Buffer.byteLength(groupedHeader(file, sha256, lines.length, selected, next)) <= byteLimit) {
       return renderGroupedRanges(file, sha256, lines, selected, next);
     }
   }
-  throw new Error("The first grouped source line exceeds 8 KiB. Read it as a single line range.");
+  throw new Error(`The first grouped source line exceeds ${byteLimit / 1024} KiB. Read it as a single line range.`);
 }
 
 function readMatchedRanges(file: string, bytes: Buffer, lines: string[], literals: string[], context: number,
@@ -113,33 +115,88 @@ function readMatchedRanges(file: string, bytes: Buffer, lines: string[], literal
     : JSON.stringify({ path: file, sha256, total_lines: lines.length, matches: [], next_start_line: null });
 }
 
-function outlineFile(file: string, bytes: Buffer, lineCount: number, start: number, end: number, literals: string[]): string {
+/** Use the same names for the outline and for exact declaration reads. */
+function visitDeclarations(file: string, bytes: Buffer,
+    emit: (name: string, first: number, last: number, documentationStart: number) => boolean): void {
   if (!/\.(?:[cm]?[jt]s|[jt]sx)$/i.test(file) || bytes.length > 512 * 1024) {
     throw new Error("The outline supports JavaScript and TypeScript files up to 512 KiB. Use match or a line range for this file.");
   }
   const source = ts.createSourceFile(file, bytes.toString("utf8"), ts.ScriptTarget.Latest, true);
-  const symbols: [name: string, start_line: number, end_line: number][] = [];
-  const maxSymbols = 48;
-  const line = (position: number) => source.getLineAndCharacterOfPosition(position).line + 1;
-  const visit = (node: ts.Node, scope: string): void => {
-    if (symbols.length > maxSymbols) return;
+  // The line reader numbers CR/LF lines. TS also treats Unicode separators as
+  // line breaks. Never use incompatible coordinates to select source text.
+  let physical = 1;
+  const physicalLines = /[\u2028\u2029]/.test(source.text) ? source.getLineStarts().map(pos => {
+    if (pos && /[\r\n]/.test(source.text[pos - 1])) physical++;
+    return physical;
+  }) : undefined;
+  const line = (position: number) => {
+    const index = source.getLineAndCharacterOfPosition(position).line;
+    return physicalLines?.[index] ?? index + 1;
+  };
+  const visit = (node: ts.Node, scope: string): boolean => {
     const named = ts.isFunctionDeclaration(node) || ts.isMethodDeclaration(node) || ts.isMethodSignature(node) ||
       ts.isClassDeclaration(node) || ts.isInterfaceDeclaration(node) || ts.isEnumDeclaration(node) ||
       ts.isTypeAliasDeclaration(node) || ts.isModuleDeclaration(node) || ts.isGetAccessor(node) || ts.isSetAccessor(node) ||
       (ts.isVariableDeclaration(node) && ts.isVariableStatement(node.parent.parent) && node.parent.parent.parent === source);
     if (named && node.name) {
-      const name = node.name.getText(source).slice(0, 96);
+      const name = node.name.getText(source);
       scope = scope ? `${scope}.${name}` : name;
-      const first = line(node.getStart(source));
-      if (first >= start && first <= end && (!literals.length || literals.some(literal => scope.includes(literal)))) {
-        symbols.push([scope.slice(-128), first, line(node.getEnd() - 1)]);
-      }
+      const declaration = ts.isVariableDeclaration(node) ? node.parent.parent : node;
+      if (!emit(scope, line(node.getStart(source)), line(declaration.getEnd() - 1), line(declaration.getStart(source, true)))) return true;
     }
-    ts.forEachChild(node, child => visit(child, scope));
+    return Boolean(ts.forEachChild(node, child => visit(child, scope) || undefined));
   };
   visit(source, "");
+}
+
+function outlineFile(file: string, bytes: Buffer, lineCount: number, start: number, end: number, literals: string[]): string {
+  const symbols: [name: string, start_line: number, end_line: number][] = [];
+  const maxSymbols = 48;
+  visitDeclarations(file, bytes, (scope, first, last) => {
+    if (first >= start && first <= end && (!literals.length || literals.some(literal => scope.includes(literal)))) {
+      symbols.push([scope.slice(-128), first, last]);
+    }
+    return symbols.length <= maxSymbols;
+  });
   return JSON.stringify({ path: file, sha256: fileHash(bytes), total_lines: lineCount,
     symbol_fields: ["name", "start_line", "end_line"], symbols: symbols.slice(0, maxSymbols), truncated: symbols.length > maxSymbols });
+}
+
+function readDeclarations(file: string, input: unknown): string {
+  if (!Array.isArray(input) || !input.length || input.length > MAX_READ_RANGES ||
+      !input.every(name => typeof name === "string" && name.trim() && name.length <= 256 && !/[\r\n]/.test(name))) {
+    throw new Error(`symbols needs 1 to ${MAX_READ_RANGES} JS/TS declaration names of 1 to 256 characters`);
+  }
+  const bytes = fs.readFileSync(file);
+  const targets = new Map([...new Set<string>(input)].map(name => [name, new Map<string, LineRange[]>()]));
+  // Resolve against the entire file, even when the default outline would
+  // truncate. Keep overloads and merged declarations in source order.
+  visitDeclarations(file, bytes, (name, _first, end, start) => {
+    for (const [target, choices] of targets) {
+      if (name !== target && (target.includes(".") || !name.endsWith("." + target))) continue;
+      const spans = choices.get(name) ?? [];
+      const last = spans.at(-1);
+      if (last && start <= last.end + 1) last.end = Math.max(last.end, end);
+      else spans.push({ start, end });
+      choices.set(name, spans);
+    }
+    return true;
+  });
+  const ranges: number[][] = [];
+  for (const [target, choices] of targets) {
+    if (!choices.size) throw new Error(`No declaration ${JSON.stringify(target)}. Use outline or match to locate the exact name.`);
+    if (choices.size > 1 && !choices.has(target)) {
+      const names = [...choices.keys()].slice(0, 4).map(name => name.slice(-128));
+      throw new Error(`Ambiguous declaration ${JSON.stringify(target)}. Specify the qualified name, e.g. ${JSON.stringify(names)}.`);
+    }
+    const selected = choices.get(target) ?? [...choices.values()][0];
+    for (const range of selected) ranges.push([range.start, range.end]);
+  }
+  if (ranges.length > MAX_READ_RANGES) throw new Error("Too many declaration ranges. Select fewer names or use ranges.");
+  // A single declaration can span more than the usual short excerpt page.
+  // Fit it within the existing exact-read byte cap before asking for a continuation.
+  return readGroupedRanges(file, bytes, bytes.toString("utf8").split(/\r\n|\n|\r/), ranges,
+    MAX_DECLARATION_LINES, MAX_EXACT_FILE_OUTPUT_BYTES);
 }
 
 /** The first row is at start. For a crowded batch, keep a full first line within the hard page limit. */
@@ -168,6 +225,13 @@ export function exactFilePage(
 /** Optional line ranges leave the legacy whole-file response unchanged. */
 export function readFileRange(file: string, args: Record<string, unknown>): string {
   const fullOutput = args.full_output === true;
+  if (args.symbols !== undefined) {
+    if (fullOutput || args.outline === true || args.ranges !== undefined || args.start_line !== undefined ||
+        args.end_line !== undefined || args.match !== undefined || args.match_context !== undefined) {
+      throw new Error("Use symbols on its own, without any other source selector");
+    }
+    return readDeclarations(file, args.symbols);
+  }
   if (fullOutput && ((args.start_line === undefined && args.end_line === undefined) || args.ranges !== undefined ||
       args.match !== undefined || args.match_context !== undefined || args.outline === true)) {
     throw new Error("Use full_output with start_line or end_line and no ranges, match, match_context or outline");

@@ -866,6 +866,9 @@ try {
     const readDefinition = getToolDefinitions({ preciseEditing: true }).find(tool => tool.function.name === "read_file");
     assert.deepEqual(readDefinition.function.parameters.properties.match.anyOf.map(option => option.type), ["string", "array"]);
     assert.equal(readDefinition.function.parameters.properties.outline.type, "boolean");
+    assert.equal(readDefinition.function.parameters.properties.symbols.maxItems, 8);
+    assert.equal(getToolDefinitions().find(tool => tool.function.name === "read_file")
+      .function.parameters.properties.symbols, undefined);
     const locate = async args => JSON.parse(await executeTool("read_file", { path: readPath, ...args }, root));
     const firstMatches = await locate({ match: "源", start_line: 90 });
     assert.deepEqual(firstMatches.matches.map(match => match.line), Array.from({ length: 12 }, (_, index) => index + 90));
@@ -914,6 +917,58 @@ try {
     assert.equal(boundedOutline.symbols.length, 48);
     assert.deepEqual(JSON.parse(await executeTool("read_file", { ...outlineArgs, start_line: 49, end_line: 50 }, root)).symbols,
       [["method48", 49, 49], ["method49", 50, 50]]);
+    const named = (symbols, extra = {}) => executeTool("read_file", { path: outlinePath, symbols, ...extra }, root);
+    assert.match(await named(["method49"]), /ranges 50-50 of 50\]\n50: function method49/, "resolve past the outline limit");
+    const scopedSource = [
+      "class Left {", "  /** Keep 注释 */", "  resolve() {", "    return 'right value';", "  }", "}",
+      "class Right {", "  resolve() { return 'different'; }", "}", "function outer() {",
+      "  function inside() { return 1; }", "  return inside();", "}", "/** Function docs */",
+      "export const answer = () => 42;", "const untouched = 1;", "",
+    ].join("\r\n");
+    fs.writeFileSync(outlinePath, scopedSource);
+    assert.match(await named(["resolve"]), /Ambiguous declaration.*Left\.resolve.*Right\.resolve/);
+    assert.match(await named(["Left.resolve", "missing"]), /No declaration/);
+    for (const combination of [{ outline: true }, { match: "inside" }, { start_line: 3 }, { full_output: true }, { ranges: [[1, 3]] }]) {
+      assert.match(await named(["inside"], combination), /Use symbols on its own/);
+    }
+    for (const bad of [null, [], [" "], [2], ["x\ny"], ["a".repeat(257)], Array(9).fill("answer")]) {
+      assert.match(await named(bad), /symbols needs/);
+    }
+    const target = { path: outlinePath, symbols: ["inside", "Left.resolve", "answer", "inside"] };
+    const selected = await readRuntime.tool("read_file", target, () => executeTool("read_file", target, root));
+    const receipt = readRuntime.evidence.at(-1);
+    assert.match(selected, /ranges 2-5,11-11,14-15 of 17\]/);
+    assert.match(selected, /2:   \/\*\* Keep 注释 \*\//);
+    assert.match(selected, /14: \/\*\* Function docs \*\//);
+    assert.doesNotMatch(selected, /different|untouched|return inside/);
+    const version = createHash("sha256").update(scopedSource).digest("hex");
+    assert.ok(selected.includes(version));
+    assert.equal(readTask.freshness(receipt, new Map()).current, true);
+    assert.match(JSON.parse(readTask.readEvidence({ evidence_id: receipt.id, start_line: 3, end_line: 5 })).content,
+      /^3:   resolve\(\)/);
+    assert.match(readTask.readEvidence({ evidence_id: receipt.id, start_line: 3, end_line: 11 }), /outside the recorded result/);
+    const edited = await executeTool("edit_file", { path: outlinePath, expected_sha256: version,
+      old_text: "    return 'right value';", new_text: "    return 'updated';" }, root);
+    assert.equal(JSON.parse(edited).changed, true);
+    assert.equal(readTask.freshness(receipt, new Map()).current, false);
+    assert.match(await named(["Left.resolve"]), /return 'updated'/);
+    assert.equal(fs.readFileSync(outlinePath, "utf8"), scopedSource.replace("right value", "updated"));
+    const longBody = Array.from({ length: 282 }, (_, i) => "  // line " + i).join("\n");
+    fs.writeFileSync(outlinePath, "function large() {\n" + longBody + "\n}\nfunction finalItem() {}\n");
+    const firstPart = await named(["large", "finalItem"]);
+    assert.match(firstPart, /ranges 1-256 of 286; next_ranges=257-285/);
+    const secondPart = await executeTool("read_file", { path: outlinePath, ranges: [[257, 285]] }, root);
+    assert.match(secondPart, /285: function finalItem/);
+    fs.writeFileSync(outlinePath, "function wide() {\n" + ("  // " + "源".repeat(60) + "\n").repeat(150) + "}");
+    const widePage = await named(["wide"]);
+    assert.ok(Buffer.byteLength(widePage) <= 16 * 1024);
+    assert.match(widePage, /next_ranges=\d+-152/);
+    assert.doesNotMatch(widePage, /\ufffd/);
+    fs.writeFileSync(outlinePath, "const separator = 'a\u2028b';\nfunction secondLine() {}\n");
+    assert.match(await named(["secondLine"]), /ranges 2-2 of 3\]\n2: function secondLine/);
+    fs.writeFileSync(outlinePath, "function api(x: string): string;\nfunction api(x: number): number;\nfunction api(x: any) { return x; }\n");
+    assert.match(await named(["api"]), /ranges 1-3 of 4\]/);
+    console.log("PASS read_file symbols resolves scoped JS/TS declarations, preserves JSDoc, pagination and exact versioned edits");
 
     let recorded = "";
     let offset = 0;
