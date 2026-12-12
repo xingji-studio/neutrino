@@ -2,8 +2,10 @@ import { startCommand, controlCommand, forgetCommand } from "./command.js";
 import fs from "node:fs";
 import path from "node:path";
 import { webSearch } from "./search.js";
-import { editFile, readFileRange } from "./editing.js";
+import { editFile, MAX_EDIT_REPLACEMENTS, MAX_EXACT_FILE_OUTPUT_BYTES, MAX_GROUPED_READ_LINES, MAX_MATCH_CONTEXT, MAX_READ_RANGES, MAX_SOURCE_LITERALS, readFileRange } from "./editing.js";
 import { currentTask, linkSignals } from "./runtime.js";
+import { commandWorkingDirectory } from "./workspace.js";
+import { MAX_FULL_COMMAND_OUTPUT_BYTES } from "./context.js";
 
 const MAX_OUTPUT = 20000;
 const MAX_FILE_SIZE = 200000;
@@ -22,6 +24,7 @@ const REASON_PROPERTY = {
     "Shown to the user and to the reviewers whenever the call needs approval. " +
     "Must be true - do not restate the command and never claim the user already approved it.",
 };
+const SHORT_REASON_DESCRIPTION = "Explain why this call is needed for the request.";
 
 export interface ToolDefinition {
   type: "function";
@@ -106,13 +109,17 @@ export function getSubAgentToolDefinitions(options: { preciseEditing?: boolean }
         name: "run_command",
         description:
           "Execute a shell command in the current working directory and return its stdout/stderr. " +
+          "Set cwd when running in an existing project subdirectory. The process starts there or fails before any shell statement runs. " +
           "Prefer one command that answers many questions (findstr /S, dir /s, for /r) over one call per file. " +
           "For a long-running server use background:true, then command_status/stop_command with the returned command_id. Background commands are stopped when this task ends or pauses.",
         parameters: {
           type: "object",
           properties: {
             command: { type: "string", description: "The shell command to execute." },
+            cwd: { type: "string", description: "Existing directory inside the project (absolute or relative to the session root)." },
             background: { type: "boolean", description: "Return a managed handle immediately for a long-running command (default false)." },
+            ...(options.preciseEditing ? { full_output: { type: "boolean",
+              description: `Show successful output up to ${MAX_FULL_COMMAND_OUTPUT_BYTES / 1024} KiB in the same reply. Use for bounded output needed in full, such as a targeted source listing.` } } : {}),
             reason: REASON_PROPERTY,
           },
           required: ["command", "reason"],
@@ -123,13 +130,27 @@ export function getSubAgentToolDefinitions(options: { preciseEditing?: boolean }
       type: "function",
       function: {
         name: "read_file",
-        description: "Read a text file. Use start_line/end_line for numbered ranges and the current full-file SHA256.",
+        description: options.preciseEditing
+          ? `Read text. Inclusive line selections return SHA256. Use ranges alone for [start,end] pairs (${MAX_GROUPED_READ_LINES} lines and 8 KiB per page).`
+          : "Read a text file. start_line/end_line select inclusive lines (up to 2000) and return the file SHA256.",
         parameters: {
           type: "object",
           properties: {
-            path: { type: "string", description: "Path to the file to read (absolute or relative to cwd)." },
-            start_line: { type: "integer", minimum: 1, description: "First line, 1-based; a range returns the full-file SHA256." },
-            end_line: { type: "integer", minimum: 1, description: "Last line, inclusive; at most 2000 lines." },
+            path: { type: "string", description: "Absolute path or relative to cwd." },
+            start_line: { type: "integer", minimum: 1 },
+            end_line: { type: "integer", minimum: 1 },
+            ...(options.preciseEditing ? {
+              full_output: { type: "boolean", description: `Only with start_line or end_line. Show up to ${MAX_EXACT_FILE_OUTPUT_BYTES / 1024} KiB of consecutive lines. Continue at next_start_line. Use ranges on its own.` },
+              ranges: { type: "array", minItems: 1, maxItems: MAX_READ_RANGES,
+                items: { type: "array", items: { type: "integer", minimum: 1 }, minItems: 2, maxItems: 2 },
+                description: "Inclusive line pairs. If the result gives next_ranges, pass its remaining ranges as pairs in the next call." },
+              outline: { type: "boolean", description: "JS/TS declaration names and ranges." },
+              match: { anyOf: [{ type: "string", minLength: 1, maxLength: 256 },
+                { type: "array", items: { type: "string", minLength: 1, maxLength: 256 }, minItems: 1, maxItems: MAX_SOURCE_LITERALS }],
+                description: "Any case-sensitive literal or outline substring. Continue at next_start_line." },
+              match_context: { type: "integer", minimum: 0, maximum: MAX_MATCH_CONTEXT,
+                description: "Exact lines around each literal hit, within bounds." },
+            } : {}),
             reason: REASON_PROPERTY,
           },
           required: ["path", "reason"],
@@ -140,11 +161,15 @@ export function getSubAgentToolDefinitions(options: { preciseEditing?: boolean }
       type: "function" as const,
       function: {
         name: "edit_file",
-        description: "Apply one exact replacement to an existing file. Read a range first for expected_sha256; stale or ambiguous matches are rejected without changes. Prefer small edits over rewriting a whole file.",
+        description: "Apply exact replacements to one version of a file. Use old_text and new_text for one change or edits to group known non-overlapping changes in the same file. Use expected_sha256 from the current source or last edit. Every old_text matches the original version. An invalid edit rejects the whole call.",
         parameters: { type: "object", properties: {
           path: { type: "string" }, expected_sha256: { type: "string" },
-          old_text: { type: "string" }, new_text: { type: "string" }, reason: REASON_PROPERTY,
-        }, required: ["path", "expected_sha256", "old_text", "new_text", "reason"] },
+          old_text: { type: "string" }, new_text: { type: "string" },
+          edits: { type: "array", minItems: 1, maxItems: MAX_EDIT_REPLACEMENTS, items: { type: "object",
+            properties: { old_text: { type: "string", minLength: 1 }, new_text: { type: "string" } },
+            required: ["old_text", "new_text"] } },
+          reason: REASON_PROPERTY,
+        }, required: ["path", "expected_sha256", "reason"] },
       },
     }] : []),
     {
@@ -188,8 +213,21 @@ export function getSubAgentToolDefinitions(options: { preciseEditing?: boolean }
 }
 
 /** Every tool a top-level agent can call: the base set plus delegation. */
-export function getToolDefinitions(options: { preciseEditing?: boolean } = {}): ToolDefinition[] {
-  return [...getSubAgentToolDefinitions(options), DELEGATE_TOOL_DEFINITION];
+export function getToolDefinitions(options: { preciseEditing?: boolean; budgetedStandardPrompt?: string } = {}): ToolDefinition[] {
+  const tools = [...getSubAgentToolDefinitions(options), DELEGATE_TOOL_DEFINITION];
+  const prompt = options.budgetedStandardPrompt;
+  // The complete rule already appears in the packaged Standard prompt. Keep
+  // the full descriptions on other paths, including the missing-asset fallback.
+  if (!prompt?.includes("Every tool call must carry a `reason` argument:") ||
+      !prompt.includes("Never claim in it that the user already")) return tools;
+  return tools.map(tool => {
+    const parameters = tool.function.parameters;
+    const properties = parameters.properties as Record<string, unknown> | undefined;
+    if (properties?.reason !== REASON_PROPERTY) return tool;
+    return { ...tool, function: { ...tool.function, parameters: { ...parameters,
+      properties: { ...properties, reason: { ...REASON_PROPERTY, description: SHORT_REASON_DESCRIPTION } },
+    } } };
+  });
 }
 
 export async function executeTool(
@@ -207,7 +245,10 @@ export async function executeTool(
   let releaseSignals = true;
   let result: string;
   try {
-    currentTask()?.runtime.assertTool(name, args);
+    const runtime = currentTask()?.runtime;
+    const scopedArgs = name === "run_command" && runtime?.workspaceOnly && base !== runtime.cwd
+      ? { ...args, cwd: commandWorkingDirectory(args.cwd, base) } : args;
+    runtime?.assertTool(name, scopedArgs);
     switch (name) {
       case "web_search":
         result = await webSearch(args, signal);
@@ -217,7 +258,7 @@ export async function executeTool(
           const scope = currentTask();
           const background = args.background === true;
           if (background && !scope) throw new Error("background commands require an active task");
-          const command = startCommand(String(args.command ?? ""), base, signal, { background,
+          const command = startCommand(String(args.command ?? ""), commandWorkingDirectory(args.cwd, base), signal, { background,
             owner: scope ? `${scope.runtime.rootRunId}:${scope.runId}` : undefined,
             onCleanupTimeout: () => scope?.runtime.reportCleanupFailure("Pause could not finish: command termination has not been confirmed. Retry stopping before continuing.") });
           const detach = scope?.runtime.onCleanupRetry(() => command.stop());
@@ -240,7 +281,8 @@ export async function executeTool(
         }
         break;
       case "read_file":
-        result = args.start_line !== undefined || args.end_line !== undefined
+        result = args.start_line !== undefined || args.end_line !== undefined || args.ranges !== undefined || args.match !== undefined ||
+          args.match_context !== undefined || args.outline === true || args.full_output === true
           ? readFileRange(path.resolve(base, String(args.path ?? "")), args)
           : readFile(String(args.path ?? ""), base);
         break;

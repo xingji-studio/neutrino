@@ -1,10 +1,11 @@
 /** Protocol errors belong to the reviewer, not to the implementation under review. */
-export type ReviewErrorCode = "output_limit" | "invalid_assessment" | "model_error";
+export type ReviewErrorCode = "output_limit" | "invalid_assessment" | "model_error" | "model_refusal" | "provider_balance";
 export class ReviewExecutionError extends Error {
   constructor(readonly code: ReviewErrorCode, message: string) { super(message); this.name = "ReviewExecutionError"; }
 }
 export interface ReviewReadRequest {
-  evidence_id?: string; check_id?: string; path?: string; offset?: number; start_line?: number; end_line?: number;
+  evidence_id?: string; operation?: number; check_id?: string; path?: string; offset?: number; start_line?: number; end_line?: number;
+  field?: "record" | "result" | "arguments"; length?: number;
 }
 export interface ReviewVerdict {
   accepted?: boolean;
@@ -33,7 +34,10 @@ export function parseReviewVerdict(answer: string): ReviewVerdict {
   if (value.read_requests !== undefined) {
     if (!Array.isArray(value.read_requests) || !value.read_requests.length || value.read_requests.length > 4 || value.accepted === true ||
         value.read_requests.some(q => !object(q) || !integer(q.offset, 0) || !integer(q.start_line, 1) || !integer(q.end_line, 1) ||
-          (q.evidence_id !== undefined ? !nonempty(q.evidence_id) || q.check_id !== undefined :
+          (q.evidence_id !== undefined || q.operation !== undefined ? q.check_id !== undefined ||
+            (q.operation === undefined ? !nonempty(q.evidence_id) : q.evidence_id !== undefined || !integer(q.operation, 1)) ||
+            (q.field !== undefined && q.field !== "record" && q.field !== "result" && q.field !== "arguments") ||
+            !integer(q.length, 1) || Number(q.length) > 12_000 :
             q.check_id !== undefined ? !nonempty(q.check_id) || (q.path !== undefined && !nonempty(q.path)) : !nonempty(q.path)))) throw invalid();
   } else if (typeof value.accepted !== "boolean" || !strings(value.unresolved) || (value.accepted && value.unresolved.length)) throw invalid();
   if (value.scope_assessments !== undefined && (!Array.isArray(value.scope_assessments) || value.scope_assessments.some(a =>

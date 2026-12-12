@@ -20,7 +20,7 @@ const {createPluginUI}=await import("../web/plugins.js");
 const {pluginCatalog}=await import("../dist/plugins/catalog.js");
 const examples=fileURLToPath(new URL("../examples/plugins/",import.meta.url));
 const model={name:"fixture",url:"https://fixture.invalid/v1",api_key:"fixture",supports_streaming:true};
-config.saveConfig({plan_first:false,auto_title:false,web_password_hash:hashWebPassword("plugin-test")});config.saveModels({providers:[{name:"Fixture",models:[model]}]});
+config.saveConfig({plan_first:false,auto_title:false,approval_mode:"request",web_password_hash:hashWebPassword("plugin-test")});config.saveModels({providers:[{name:"Fixture",models:[model]}]});
 fs.mkdirSync(config.PRO_DIR,{recursive:true});fs.writeFileSync(path.join(config.PRO_DIR,"model.json"),'{"tier":[]}');
 let server,session,ui;const originalFetch=globalThis.fetch;const originalStream=LLMClient.prototype.streamTurn;
 const waitFor=async(predicate,message="condition")=>{const until=Date.now()+15000;while(!predicate()){assert(Date.now()<until,`Timed out: ${message}`);await new Promise(r=>setTimeout(r,10));}};
@@ -78,7 +78,8 @@ try{
 
   // Real DOM host plus an opaque iframe message peer: permission, revision and recovery contracts.
   const {window,document}=parseHTML('<html lang="en"><body><div id="app"><aside id="sidebar"><div class="sidebar-tools"></div></aside><main><header id="main-header"></header><aside id="plan-card" class="hidden"></aside><section id="messages"><article class="message tool" data-plugin-message="0"><details>original result</details></article></section><footer class="composer"><div class="composer-inner"><div class="composer-card"><textarea id="input">unsent draft</textarea></div></div></footer></main></div></body></html>');
-  globalThis.document=document;globalThis.window=window;globalThis.MutationObserver=window.MutationObserver;globalThis.Option=function(text,value){const option=document.createElement("option");option.textContent=text;option.value=value;return option;};globalThis.crypto={getRandomValues:array=>webcrypto.getRandomValues(array)};
+  globalThis.document=document;globalThis.window=window;globalThis.MutationObserver=window.MutationObserver;globalThis.Option=function(text,value){const option=document.createElement("option");option.textContent=text;option.value=value;return option;};
+  globalThis.crypto ??= webcrypto;
   window.HTMLDialogElement?.prototype;
   const input=document.getElementById("input");let identity="one",submissions=0;const notices=[];
   const clientAPI=async(route,init)=>{const headers={...init?.headers,Cookie:cookie};return originalFetch(new URL(route,server.url),{...init,headers});};

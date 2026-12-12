@@ -43,6 +43,11 @@ export function normalizeGoal(value: unknown, restore = false): GoalState | null
   };
 }
 
+export function requestWithGoal(prompt: string, goal: GoalState | null | undefined): string {
+  return goal?.status === "active" && goal.objective !== prompt
+    ? `Persistent user goal: ${goal.objective}\n\nLatest user instruction: ${prompt}` : prompt;
+}
+
 type GoalCommand = { action: "status" | "help" | "pause" | "resume" | "clear" } |
   { action: "start"; objective: string; tokenBudget?: number } | { action: "error"; error: string };
 export function parseGoalCommand(text: string): GoalCommand | null {
@@ -77,7 +82,7 @@ export interface GoalAction {
 export class GoalController {
   private state: GoalState | null;
   private bound?: { runtime: TaskRuntime; goal: GoalState; charged: number };
-  constructor(saved?: unknown) { this.state = normalizeGoal(saved, true); }
+  constructor(saved?: unknown, pauseOnRestore = true) { this.state = normalizeGoal(saved, pauseOnRestore); }
 
   snapshot(): GoalState | null {
     this.sync();
@@ -153,11 +158,12 @@ export class GoalController {
       (goal.reason ? `\nPrevious goal checkpoint (context only): ${goal.reason}` : "");
   }
   request(prompt: string): string {
-    return this.active && this.state?.objective !== prompt ? `Persistent user goal: ${this.state!.objective}\n\nLatest user instruction: ${prompt}` : prompt;
+    return requestWithGoal(prompt, this.state);
   }
   begin(runtime: TaskRuntime): void {
     if (!this.active || !this.state) return;
     this.sync();
+    this.state.tokensUsed = Math.max(this.state.tokensUsed, runtime.goalStartTokens ?? 0);
     this.bound = { runtime, goal: this.state, charged: 0 };
     this.state.turns++;
     this.state.runTurns++;

@@ -73,6 +73,8 @@ export interface ModelInfo {
   url: string;
   api_key: string;
   supports_streaming: boolean;
+  /** Native Chat Completions JSON output on an explicitly compatible route. */
+  supports_json_output?: boolean;
   /** Context capacity in tokens; omitted models use 1M. */
   context_window?: number;
   /**
@@ -216,9 +218,9 @@ export const DEFAULT_CONFIG: Record<string, unknown> = {
   // off for every request.
   plan_first: true,
   // Default for new conversations; each conversation can override it.
-  approval_mode: "request",
-  // Delete-class commands need a human unless this and Auto Approval are on.
-  auto_approve_extreme_risk: false,
+  approval_mode: "auto",
+  // Delete-class commands use three independent review rounds in Auto Approval mode.
+  auto_approve_extreme_risk: true,
   // Audible cue when a turn ends or an approval request is waiting.
   sound_alerts: true,
   // Model that reviews approval requests. Empty = same model as the chat.
@@ -432,28 +434,40 @@ function readConfigFile(file: string): Record<string, unknown> | null {
   }
 }
 
-export function loadConfig(mode: Mode = "standard"): Record<string, unknown> {
-  if (mode === "pro") {
-    // Pro keeps its own file, with credentials/approval policy layered on top
-    // from the main config so those stay shared by construction.
-    const own = readConfigFile(PRO_CONFIG_FILE) ?? {};
-    const shared = readConfigFile(CONFIG_FILE) ?? DEFAULT_CONFIG;
-    const merged: Record<string, unknown> = { ...DEFAULT_CONFIG, ...own };
-    for (const key of SHARED_CONFIG_KEYS) merged[key] = shared[key] ?? DEFAULT_CONFIG[key];
-    return merged;
-  }
+function loadStandardConfig(initialize: boolean): Record<string, unknown> {
   try {
-    ensureDirs();
-    if (!fs.existsSync(CONFIG_FILE)) {
-      saveConfig(DEFAULT_CONFIG);
-      return { ...DEFAULT_CONFIG };
+    if (initialize) ensureDirs();
+    const saved = JSON.parse(fs.readFileSync(CONFIG_FILE, "utf-8")) as Record<string, unknown>;
+    if (saved && typeof saved === "object" && !Array.isArray(saved)) {
+      return {
+        ...saved,
+        approval_mode: saved.approval_mode === undefined ? DEFAULT_CONFIG.approval_mode : normalizeApprovalMode(saved.approval_mode),
+        auto_approve_extreme_risk: saved.auto_approve_extreme_risk === undefined
+          ? DEFAULT_CONFIG.auto_approve_extreme_risk : saved.auto_approve_extreme_risk === true,
+      };
     }
-    return JSON.parse(fs.readFileSync(CONFIG_FILE, "utf-8")) as Record<string, unknown>;
-  } catch {
-    // The approval gate reads this on every tool call; a directory we cannot
-    // create or a file we cannot parse must fall back, not throw.
-    return { ...DEFAULT_CONFIG };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      try {
+        if (initialize) fs.writeFileSync(CONFIG_FILE, JSON.stringify(DEFAULT_CONFIG, null, 2), { encoding: "utf-8", flag: "wx" });
+        return { ...DEFAULT_CONFIG };
+      } catch (writeError) {
+        if ((writeError as NodeJS.ErrnoException).code === "EEXIST") return loadStandardConfig(false);
+      }
+    }
   }
+  // An unreadable config may contain a user's manual approval preference.
+  return { ...DEFAULT_CONFIG, approval_mode: "request", auto_approve_extreme_risk: false };
+}
+
+export function loadConfig(mode: Mode = "standard"): Record<string, unknown> {
+  const shared = loadStandardConfig(mode === "standard");
+  if (mode === "standard") return shared;
+  // Pro layers credentials and the machine-wide approval policy over its own settings.
+  const own = readConfigFile(PRO_CONFIG_FILE) ?? {};
+  const merged: Record<string, unknown> = { ...DEFAULT_CONFIG, ...own };
+  for (const key of SHARED_CONFIG_KEYS) merged[key] = shared[key] ?? DEFAULT_CONFIG[key];
+  return merged;
 }
 
 export function saveConfig(data: Record<string, unknown>, mode: Mode = "standard"): void {
@@ -569,7 +583,7 @@ export function saveSession(
     goal: normalizeGoal(goal === undefined ? existing?.goal : goal),
     ...((fastRun ?? existing?.fast_run) ? { fast_run: fastRun ?? existing?.fast_run } : {}),
     ...((taskRun ?? existing?.task_run) ? { task_run: taskRun ?? existing?.task_run } : {}),
-    approval_mode: normalizeApprovalMode(approvalMode ?? existing?.approval_mode),
+    approval_mode: normalizeApprovalMode(approvalMode ?? existing?.approval_mode ?? loadConfig(mode).approval_mode),
     agent_mode: mode === "pro" ? "standard" : normalizeAgentMode(agentMode ?? existing?.agent_mode),
     ...(mode === "pro" && (proPreset ?? existing?.pro_preset)
       ? { pro_preset: proPreset ?? existing?.pro_preset } : {}),
@@ -707,17 +721,17 @@ export function loadPlannerPrompt(): string {
   const prompt = (
     readAsset(path.join(PKG_ROOT, "assets", "planner.txt"), path.join(PKG_ROOT, "planner.txt")) ??
     "Split the user's request into ordered, independent steps a coding agent can execute one at a " +
-      "time. Answer with JSON only: {\"goal\": \"...\", \"steps\": [{\"title\": \"...\"}]}."
+      "time. Answer with JSON only: {\"goal\":\"...\",\"steps\":[{\"title\":\"...\",\"kind\":\"implement\",\"targets\":[]}]}."
   );
   return pluginPrompt(prompt,"planner");
 }
 
-/** Template for the per-step system text; `{{index}}`, `{{plan}}`, … are filled in. */
+/** Template for an individual plan step in the executor transcript. */
 export function loadStepPrompt(): string {
   return (
     readAsset(path.join(PKG_ROOT, "assets", "step.txt"), path.join(PKG_ROOT, "step.txt")) ??
-    "You are executing step {{index}} of {{total}} of this plan:\n{{plan}}\n\nDo only: {{step}}\n" +
-      "Verify it, then stop and report what you did."
+    "You are executing step {{index}} of {{total}} in the plan above.\n" +
+      "Current step {{index}}: {{step}}\n{{detail}}\nVerify it, then stop and report what you did."
   );
 }
 

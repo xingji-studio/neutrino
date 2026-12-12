@@ -54,12 +54,13 @@ import {
   normalizeContext,
   type ConversationContext,
 } from "../compact.js";
-import { TaskRuntime, TaskControlError, currentTask, linkSignals, taskLimits, taskBudgetScope, resumeTaskSnapshot, blockedTaskSnapshot, type AgentStatus, type TaskSnapshot } from "../llm/runtime.js";
-import { prepareContext, outputAllowance, finalTaskReport } from "../llm/context.js";
+import { TaskRuntime, TaskControlError, currentTask, linkSignals, taskLimits, taskBudgetScope, taskModelBudget, resumeTaskSnapshot, blockedTaskSnapshot, type AgentStatus, type TaskSnapshot } from "../llm/runtime.js";
+import { prepareContext, outputAllowance, finalTaskReport, measureMainPrompt, standardRuntimeNotice } from "../llm/context.js";
 import { StandardTask, STANDARD_FINISH, STANDARD_FINISH_DEFINITION, STANDARD_EVIDENCE_DEFINITION, type StandardFinishResult } from "../llm/standard.js";
 import { STANDARD_CHECK_DEFINITIONS, STANDARD_CHECK_TOOLS } from "../llm/standard-checks.js";
 import { FINISH_STEP_TOOL, FINISH_STEP_DEFINITION, finishPlanStep, preparePlan, settlePlan } from "../llm/plan.js";
 import { LLMClient, describeError } from "../llm/client.js";
+import { cacheableSystemMessage } from "../llm/prompt-cache.js";
 import { defaultProPreset, loadProModels, loadProPrompt, proMaxRecursionDepth, requireProPreset, type ProRole } from "../pro/config.js";
 import { resolveProTeam, ProPreflightError } from "../pro/preflight.js";
 import { ProAgentTeam, getProToolDefinitions } from "../pro/agents.js";
@@ -69,13 +70,14 @@ import {
   buildPlannerInput,
   needsStandardPlan,
   STANDARD_PLANNING_CONTRACT,
+  standardPlanningOptions,
   lastRequestText,
   needsPlan,
   parsePlan,
-  coalesceStandardPlan,
   planMessage,
   planTranscript,
   renderStepDirective,
+  resolveStandardPlan,
   resumePlan,
   stopPlan,
   type PlanState,
@@ -228,13 +230,15 @@ export function resolveModel(
   return { ok: true, model };
 }
 
+interface ResumeOptions { preserveActiveGoal?: boolean }
+
 /** Build a web session from a saved transcript, or explain why we cannot. */
-export function resumeSession(source: SessionData, selection?: ModelSelection, mode: Mode = "standard"): ResumeOutcome {
+export function resumeSession(source: SessionData, selection?: ModelSelection, mode: Mode = "standard", options?: ResumeOptions): ResumeOutcome {
   if (mode === "pro") {
     try {
       const initial = proInitialSelection(source.pro_preset ?? defaultProPreset());
       return { ok: true, session: new WebSession({ ...source, provider: initial.provider,
-        model: initial.model.name, intensity: initial.intensity }, initial.model, mode) };
+        model: initial.model.name, intensity: initial.intensity }, initial.model, mode, false, options) };
     } catch (error) {
       return { ok: false, error: describeError(error) };
     }
@@ -242,7 +246,7 @@ export function resumeSession(source: SessionData, selection?: ModelSelection, m
   const updated = selection ? { ...source, ...selection } : source;
   const resolved = resolveModel(updated.model, updated.provider);
   if (!resolved.ok) return resolved;
-  return { ok: true, session: new WebSession(updated, resolved.model, mode) };
+  return { ok: true, session: new WebSession(updated, resolved.model, mode, false, options) };
 }
 
 export class WebSession implements LiveAgent {
@@ -318,7 +322,7 @@ export class WebSession implements LiveAgent {
   /** Reviewer count while an automated review runs, null otherwise. */
   private reviewing: LiveReviewProgress | null = null;
 
-  constructor(source: SessionData, model: ModelInfo, mode: Mode = "standard", newConversation = false) {
+  constructor(source: SessionData, model: ModelInfo, mode: Mode = "standard", newConversation = false, options: ResumeOptions = {}) {
     this.clientId = source.client_id;
     this.inputReceipts = source.input_receipts ?? [];
     this.receiptHashes = source.input_receipt_hashes ?? {};
@@ -336,10 +340,14 @@ export class WebSession implements LiveAgent {
     this.sessionId = source.id;
     this.sessionTitle = new SessionTitle(source.title ?? "", newConversation);
     this.messages = (source.messages as Msg[]).slice();
+    if (this.pendingInput && this.pendingInput === lastRequestText(this.messages)) {
+      this.queued = this.pendingInput;
+      this.paused = true;
+    }
     this.context = normalizeContext(source.context, this.messages.filter((m) => m.role !== "system").length);
     this.plan = resumePlan(source.plan ?? null);
     this.lastTask = resumeTaskSnapshot(source.task_run);
-    this.goals = new GoalController(source.goal);
+    this.goals = new GoalController(source.goal, !options.preserveActiveGoal);
     this.fastState = source.fast_run ? structuredClone(source.fast_run) : undefined;
     if (this.fastState && !["completed", "failed", "cancelled"].includes(this.fastState.phase)) {
       this.fastState.phase = "failed";
@@ -363,7 +371,11 @@ export class WebSession implements LiveAgent {
 
   /** Called only after the service reconciles the previous owner's ledger. */
   recoverExecution(): void {
-    if (!this.busy && !this.disposed) this.startTurn();
+    if (this.busy || this.disposed) return;
+    if (this.queued) {
+      this.paused = false;
+      this.maybeFlushQueue();
+    } else this.startTurn();
   }
 
   /** Detach from the hub. The transcript stays on disk. */
@@ -531,7 +543,7 @@ export class WebSession implements LiveAgent {
     // runs its tool calls through the gate instead of asking the human again.
     const restart = !this.queued && lastRequestText(this.messages) !== "";
     if (!this.queued && !restart) return;
-    this.autoApproveNextTurn = true;
+    this.autoApproveNextTurn = this.taskRuntime !== null;
     // A queued message starts the next turn on its own; otherwise the paused turn
     // is restarted from the transcript the pause kept, partial answer included.
     if (this.queued) this.maybeFlushQueue();
@@ -726,13 +738,15 @@ export class WebSession implements LiveAgent {
    * pass, exactly as it did before planning existed.
    */
   private async runTurn(token: number, turnMessages: Msg[], approvalContext: ApprovalContext): Promise<void> {
+    const taskConfig = loadConfig(this.mode);
     const runtime = new TaskRuntime({
       executionMode: this.mode === "pro" ? "pro" : this.activeAgentMode,
       request: approvalContext.prompt, priorUserRequests: approvalContext.priorUserRequests,
+      latestInput: lastRequestText(turnMessages),
       previousTask: this.taskRuntime?.snapshot() ?? this.lastTask,
-      cwd: this.dir, signal: this.turnAbort?.signal, limits: taskLimits(loadConfig(this.mode)),
-      budgetScope: taskBudgetScope(loadConfig(this.mode)),
-      goalTokenBudget: this.goals.remainingTokens(),
+      cwd: this.dir, signal: this.turnAbort?.signal, limits: taskLimits(taskConfig),
+      budgetScope: taskBudgetScope(taskConfig), ...taskModelBudget(taskConfig),
+      goal: this.goals.snapshot() ?? undefined,
       journalDir: path.join(sessionDir(this.mode), "tasks", path.basename(this.sessionId || "unsaved")),
     });
     this.taskRuntime = runtime;
@@ -804,22 +818,33 @@ export class WebSession implements LiveAgent {
     if (plan) {
       this.plan = plan;
       if (currentTask()) currentTask()!.runtime.plan = plan;
-      this.messages.push({ role: "assistant", content: planMessage(plan) });
+      const apiMessages = this.buildApiMessages(this.turnView(turnMessages));
+      const activePlan = { role: "assistant" as const, content: planMessage(plan) };
+      apiMessages.push(activePlan);
+      this.messages.push({ ...activePlan });
       this.save();
       this.publishLive();
       const template = loadStepPrompt();
       for (let i = 0; i < plan.steps.length; i++) {
         if (token !== this.turnToken || this.paused) return;
         this.setStep(i, "active");
+        const step = standardRuntimeNotice(renderStepDirective(template, plan, i));
+        apiMessages.push(step);
         const finished = await this.agentLoop(
-          this.buildApiMessages(this.turnView(turnMessages), renderStepDirective(template, plan, i)),
+          apiMessages,
           token,
           approvalContext,
           i === plan.steps.length - 1,
+          step,
+          activePlan,
         );
         if (token !== this.turnToken || this.paused) return;
         this.setStep(i, currentTask()?.signal.aborted ? "cancelled" : finished ? "done" : this.taskOutcome === "partial" ? "blocked" : "failed");
         if (!finished) break;
+        if (this.standardTask?.state.status === "completed") {
+          for (let remaining = i + 1; remaining < plan.steps.length; remaining++) this.setStep(remaining, "skipped");
+          break;
+        }
       }
     } else {
       await this.agentLoop(this.buildApiMessages(this.turnView(turnMessages)), token, approvalContext);
@@ -995,10 +1020,7 @@ export class WebSession implements LiveAgent {
     this.publishLive();
   }
 
-  /**
-   * Run the planner agent over the current request. Null on every failure path:
-   * a plan must improve a turn, never be a new way for one to fail.
-   */
+  /** Try one planner request and keep a usable plan, even when it has one work group. */
   private async makePlan(token: number): Promise<PlanState | null> {
     if (!planFirstEnabled(this.mode)) return null;
     const request = lastRequestText(this.messages);
@@ -1009,11 +1031,13 @@ export class WebSession implements LiveAgent {
     this.publishLive();
     try {
       const client = new LLMClient(this.model, this.provider, this.intensity);
+      const runtime = currentTask()?.runtime;
       const answer = await client.complete(
         `${loadPlannerPrompt()}\n\n${STANDARD_PLANNING_CONTRACT}`,
         buildPlannerInput({ request, cwd: this.dir, transcript: planTranscript(this.messages) }),
         {
-          ...(currentTask()?.runtime.diagnostics ? { diagnostic: { role: "planning" as const } } : {}),
+          ...standardPlanningOptions(this.model, this.provider, runtime),
+          ...(runtime?.diagnostics ? { diagnostic: { role: "planning" as const } } : {}),
           onRetry: (notice) => {
             this.retrying = notice;
             this.publishLive();
@@ -1027,7 +1051,10 @@ export class WebSession implements LiveAgent {
         this.lastPromptTokens = client.usage.prompt;
       }
       if (token !== this.turnToken) return null;
-      return coalesceStandardPlan(parsePlan(answer), request, this.dir);
+      const plan = resolveStandardPlan(answer, request, this.dir);
+      if (!plan && client.outcome?.error?.code === "output_limit") this.standardTask?.recordPlanningFallback("output_limit");
+      else if (!plan && client.outcome?.status === "completed") this.standardTask?.recordPlanningFallback("unusable_outline");
+      return plan;
     } catch {
       return null;
     } finally {
@@ -1061,14 +1088,14 @@ export class WebSession implements LiveAgent {
   }
 
   private buildApiMessages(messages = this.messages, directive = ""): ApiMessage[] {
-    // A step directive extends the system prompt: the plan is an instruction, not
-    // something the user just said.
-    const prompt = (this.mode === "pro" ? loadProPrompt("main_model") : loadAgentPrompt(this.activeAgentMode)) + this.goals.instructions();
+    // Pro can add a fixed task directive to the system prompt.
+    const stablePrompt = this.mode === "pro" ? loadProPrompt("main_model") : loadAgentPrompt(this.activeAgentMode);
+    const prompt = stablePrompt + this.goals.instructions();
     const standard = this.standardTask?.runtime === currentTask()?.runtime ? this.standardTask : null;
     const api: ApiMessage[] = [
-      { role: "system", content: standard ? prompt + `\n\n${standard.runtime.instructions()}\n\n${standard.instructions()}` +
-        (directive ? `\n\n${directive}` : "") : (directive ? `${prompt}\n\n${directive}` : prompt) +
-        (currentTask() ? `\n\n${currentTask()!.runtime.instructions()}` : "") },
+      cacheableSystemMessage(standard ? prompt + `\n\n${standard.runtime.instructions()}\n\n${standard.instructions()}` :
+        (directive ? `${prompt}\n\n${directive}` : prompt) +
+        (currentTask() ? `\n\n${currentTask()!.runtime.instructions()}` : ""), stablePrompt),
     ];
     for (const m of modelHistory(messages, this.context)) {
       if (m.role === "user" || m.role === "assistant") {
@@ -1085,39 +1112,54 @@ export class WebSession implements LiveAgent {
    * true when the model finished on its own, false when the turn was cut short;
    * the caller owns the turn's end because a planned turn runs this per step.
    */
-  private async agentLoop(apiMessages: ApiMessage[], token: number, approvalContext: ApprovalContext, finalStandardStep = true): Promise<boolean> {
+  private async agentLoop(apiMessages: ApiMessage[], token: number, approvalContext: ApprovalContext,
+    finalStandardStep = true, activeStep?: ApiMessage, activePlan?: ApiMessage): Promise<boolean> {
     const standardContext = this.standardTask?.runtime === currentTask()?.runtime ? this.standardTask : null;
     const standard = finalStandardStep ? standardContext : null;
     const tools = this.mode === "pro" ? [...getProToolDefinitions(), FINISH_STEP_DEFINITION] : [
-      ...getToolDefinitions({ preciseEditing: this.activeAgentMode === "standard" }),
+      ...getToolDefinitions({ preciseEditing: this.activeAgentMode === "standard",
+        budgetedStandardPrompt: standardContext?.runtime.budgetOutputFloor !== undefined ? apiMessages[0]?.content : undefined }),
       ...(this.activeAgentMode === "ptc" ? [(await import("../llm/codemode.js")).getCodeToolDefinition()] : []),
     ];
     const team = this.proTeam;
-    if (standardContext) {
-      tools.push(STANDARD_EVIDENCE_DEFINITION, ...STANDARD_CHECK_DEFINITIONS);
-      if (standard) tools.push(STANDARD_FINISH_DEFINITION);
-      apiMessages[0] = { ...apiMessages[0], content: `${apiMessages[0].content ?? ""}\n\n${standardContext.evidenceBrief()}` };
-    }
+    if (standardContext) tools.push(STANDARD_EVIDENCE_DEFINITION, ...STANDARD_CHECK_DEFINITIONS, STANDARD_FINISH_DEFINITION);
     let emptyReplies = 0;
     try {
       while (true) {
         if (token !== this.turnToken || this.paused) return false;
-        // Match the terminal: long tasks can keep using tools until the model
-        // finishes, while older tool results are trimmed near the context limit.
-        apiMessages = this.trimApiMessages(apiMessages);
-        if (currentTask()) await prepareContext({
-          messages: apiMessages, tools, capacity: team?.contextWindow("main_model") ?? modelContextWindow(this.provider, this.model, this.mode),
+        if (!standardContext) this.trimApiMessages(apiMessages);
+        const workspaceProgress = standardContext?.workspaceProgressNotice();
+        if (workspaceProgress) apiMessages.push(standardRuntimeNotice(workspaceProgress, "workspace"));
+        const projectScripts = standardContext?.projectScriptsNotice();
+        if (projectScripts) apiMessages.push(standardRuntimeNotice(projectScripts, "project-scripts"));
+        const progressNotice = standardContext?.executionProgressNotice(activeStep);
+        if (progressNotice) apiMessages.push(standardRuntimeNotice(progressNotice));
+        const budgetNotice = standardContext?.workingBudgetNotice();
+        if (budgetNotice) apiMessages.push(standardRuntimeNotice(budgetNotice, true));
+        const runtime = currentTask()?.runtime;
+        const capacity = team?.contextWindow("main_model") ?? modelContextWindow(this.provider, this.model, this.mode);
+        const outputLimit = outputAllowance(capacity, runtime?.outputLimit);
+        const availableTools = standardContext?.workingToolDefinitions(tools) ?? tools;
+        if (runtime) await prepareContext({
+          messages: apiMessages, tools: availableTools, capacity, outputLimit: runtime.outputLimit,
           createClient: () => team?.client("main_model") ?? new LLMClient(this.model, this.provider, this.intensity),
           stream: { signal: currentTask()!.runtime.signal, cancelled: () => token !== this.turnToken || this.paused },
           onUsage: usage => { this.tokens.prompt += usage.prompt; this.tokens.completion += usage.completion; },
-          ...(standardContext ? { workingSet: true, onCheckpoint: stats => standardContext.runtime.note("standard_context_checkpoint", stats), remainingBudget: currentTask()!.runtime.remainingRequestTokens(), evidenceBrief: standardContext.evidenceBrief() } : {}),
+          ...(standardContext ? { workingSet: true, reservedReview: standardContext.runtime.budgetOutputFloor !== undefined,
+            activePlan, activeStep, previousMainPrompt: standardContext.previousMainPrompt,
+            onCheckpoint: stats => standardContext.runtime.note("standard_context_checkpoint", stats),
+            fitBudgetTools: packed => standardContext.prepareWorkingRequest(packed, availableTools, outputLimit).tools,
+            remainingBudget: standardContext.runtime.remainingRequestTokens(), budgetOutputFloor: standardContext.runtime.budgetOutputFloor,
+            evidenceBrief: (maxEntries, alreadyShown) => standardContext.evidenceBrief(maxEntries, alreadyShown) } : {}),
         });
+        const workingRequest = standardContext?.prepareWorkingRequest(apiMessages, availableTools, outputLimit);
+        const inputBytes = workingRequest?.inputBytes ?? 0;
         const client = team ? team.client("main_model") : new LLMClient(this.model, this.provider, this.intensity);
         let text = "";
         this.streamingContent = "";
         this.publishLive();
-        for await (const chunk of client.streamTurn(apiMessages, tools, {
-          maxOutputTokens: outputAllowance(team?.contextWindow("main_model") ?? modelContextWindow(this.provider, this.model, this.mode)),
+        for await (const chunk of client.streamTurn(apiMessages, workingRequest?.tools ?? availableTools, {
+          maxOutputTokens: outputLimit,
           onRetry: (notice) => {
             this.retrying = notice;
             this.publishLive();
@@ -1138,6 +1180,9 @@ export class WebSession implements LiveAgent {
           this.tokens.prompt += client.usage.prompt;
           this.tokens.completion += client.usage.completion;
           this.lastPromptTokens = client.usage.prompt;
+          if (standardContext && client.usage.prompt > 0 && client.outcome?.status === "completed") {
+            standardContext.previousMainPrompt = measureMainPrompt(apiMessages, inputBytes, client.usage.prompt, standardContext.previousMainPrompt);
+          }
         }
         if (currentTask()?.signal.aborted || client.outcome?.status === "cancelled") {
           this.taskOutcome = "cancelled";
@@ -1159,17 +1204,18 @@ export class WebSession implements LiveAgent {
           const recovery = standardContext.recoverOutputLimit();
           if (recovery) {
             this.streamingContent = null;
-            apiMessages.push({ role: "user", content: recovery });
+            apiMessages.push(standardRuntimeNotice(recovery));
             continue;
           }
         }
         if (client.outcome?.status === "failed") {
           const recorded = currentTask()?.runtime.evidence.length ? currentTask()!.runtime.partialReport() : "";
           const message = client.outcome.error?.message ?? "Model request failed";
+          const partial = client.outcome.error?.code === "model_refusal" ? "" : text;
           this.taskOutcome = recorded ? "partial" : "failed";
           this.streamingContent = null;
-          this.messages.push({ role: "assistant", content: text +
-            (text.includes(message) ? "" : `\n[Error: ${message}]`) + (recorded ? `\n\n${recorded}` : "") });
+          this.messages.push({ role: "assistant", content: partial +
+            (partial.includes(message) ? "" : `\n[Error: ${message}]`) + (recorded ? `\n\n${recorded}` : "") });
           return false;
         }
         const toolCalls = client.toolCalls;
@@ -1205,7 +1251,7 @@ export class WebSession implements LiveAgent {
             const feedback = standard.naturalCompletion();
             if (feedback) {
               this.streamingContent = null;
-              apiMessages.push({ role: "user", content: feedback });
+              apiMessages.push(standardRuntimeNotice(feedback));
               continue;
             }
           }
@@ -1220,6 +1266,7 @@ export class WebSession implements LiveAgent {
           if (!success) this.taskOutcome = "failed";
           return success;
         }
+        const fileReadsInBatch = standardContext ? toolCalls.filter(call => call.name === "read_file").length : 0;
         for (const call of toolCalls) {
           if (token !== this.turnToken || this.paused) return false;
           const args = parseArguments(call.arguments);
@@ -1235,7 +1282,8 @@ export class WebSession implements LiveAgent {
 
           const decision = await this.requestApproval(call.name, standardContext?.approvalArguments(call.name, args) ?? args, {
             ...approvalContext,
-            context: captureApprovalContext(apiMessages).context,
+            context: captureApprovalContext(apiMessages, { conciseActivity: Boolean(standardContext) }).context,
+            separateProposal: standardContext ? true : undefined,
           });
           if (token !== this.turnToken || this.paused) return false;
           if (!decision.approved) {
@@ -1270,20 +1318,20 @@ export class WebSession implements LiveAgent {
                 if (call.name === "read_task_evidence") return standardContext.readEvidence(args);
                 if (STANDARD_CHECK_TOOLS.has(call.name)) return standardContext.controlTool(call.name, args,
                   (command, cwd) => executeTool("run_command", { command, reason: args.reason }, cwd));
-                if (!standard) return "[Error: whole-task completion is only available at the final step]";
+                if (!finalStandardStep && !standardContext.canSubmitDuringPlan) return "[Error: record successful work or a check before proposing early completion]";
                 if (toolCalls.length !== 1) {
-                  standardFinish = standard.invalidCompletion("finish_standard_task must be called alone after other tools settle");
+                  standardFinish = standardContext.invalidCompletion("finish_standard_task must be called alone after other tools settle");
                   return JSON.stringify(standardFinish);
                 }
-                standardFinish = await standard.finish(args, {
+                standardFinish = await standardContext.finish(args, {
                   createClient: () => new LLMClient(this.model, this.provider, this.intensity),
                   capacity: modelContextWindow(this.provider, this.model),
                   cancelled: () => token !== this.turnToken || this.paused,
                   onUsage: usage => { this.tokens.prompt += usage.prompt; this.tokens.completion += usage.completion; },
                   inspect: async readArgs => {
                     const runtime = currentTask()!.runtime;
-                    const decision = await this.requestApproval("read_file", readArgs, { ...approvalContext,
-                      context: captureApprovalContext(apiMessages).context });
+                    const decision = await this.requestApproval("read_file", readArgs, { ...approvalContext, separateProposal: true,
+                      context: captureApprovalContext(apiMessages, { conciseActivity: true }).context });
                     if (!decision.approved) {
                       const denied = `[Not executed: independent read approval denied (${decision.source}): ${decision.reason}]`;
                       runtime.recordTool("read_file", readArgs, denied, "denied");
@@ -1305,20 +1353,22 @@ export class WebSession implements LiveAgent {
             result = `Error: ${err instanceof Error ? err.message : String(err)}`;
           }
           if (this.disposed) return false;
-          if (standardContext?.required) {
+          if (standardContext?.required && !toolMsg.evidenceId) {
             const evidence = currentTask()?.runtime.evidence.at(-1);
             if (evidence) { toolMsg.evidenceId = evidence.id; toolMsg.executionStatus = evidence.status; }
           }
           toolMsg.result = result;
           this.save();
           if (token !== this.turnToken || this.paused) return false;
-          if (standardFinish?.completed && !standard!.acceptedArtifactsCurrent()) {
-            standardFinish = standard!.invalidCompletion("Artifacts changed after completion review. Read the current artifacts and refresh affected checks before retrying completion.");
+          if (standardFinish?.completed && !standardContext!.acceptedArtifactsCurrent()) {
+            standardFinish = standardContext!.invalidCompletion("Artifacts changed after completion review. Read the current artifacts and refresh affected checks before retrying completion.");
             result = toolMsg.result = JSON.stringify(standardFinish);
             this.save();
           }
-          apiMessages.push({ role: "tool", content: toolMsg.evidenceId && (this.mode === "pro" || this.standardTask?.required)
-            ? `${result}\n[Task evidence: ${toolMsg.evidenceId}; status=${toolMsg.executionStatus}]` : result, tool_call_id: call.id });
+          apiMessages.push(standardContext?.modelToolMessage(toolMsg, call.id, apiMessages, fileReadsInBatch) ?? {
+            role: "tool", tool_call_id: call.id, content: toolMsg.evidenceId && this.mode === "pro"
+              ? `${result}\n[Task evidence: ${toolMsg.evidenceId}; status=${toolMsg.executionStatus}]` : result,
+          });
           if (standardFinish?.settled) {
             this.taskOutcome = standardFinish.completed ? "completed" : "partial";
             this.messages.push({ role: "assistant", content: standardFinish.report });
@@ -1386,8 +1436,10 @@ export class WebSession implements LiveAgent {
     const linked = linkSignals(signal, currentTask()?.signal);
     signal = linked.signal;
     try {
-      currentTask()?.runtime.assertTool(tool, args);
-      const plugins = currentTask()?.runtime.plugins;
+      const runtime = currentTask()?.runtime;
+      runtime?.assertTool(tool, args);
+      if (this.standardTask && this.standardTask.runtime === runtime) this.standardTask.validateApproval(tool, args);
+      const plugins = runtime?.plugins;
       if (plugins) await plugins.guardTool(tool, args);
     }
     catch (error) { linked.dispose(); return { approved: false, source: "input", reason: error instanceof Error ? error.message : String(error) }; }
@@ -1639,20 +1691,17 @@ export class WebSession implements LiveAgent {
   }
 
   /** Trim old tool results in a long turn without changing the saved history. */
-  private trimApiMessages(apiMessages: ApiMessage[]): ApiMessage[] {
+  private trimApiMessages(apiMessages: ApiMessage[]): void {
     const threshold = this.compressThreshold();
-    if (threshold <= 0 || this.lastPromptTokens < threshold) return apiMessages;
+    if (threshold <= 0 || this.lastPromptTokens < threshold) return;
     const toolIdx: number[] = [];
     for (let i = 0; i < apiMessages.length; i++) {
       if (apiMessages[i].role === "tool") toolIdx.push(i);
     }
     const dropCount = toolIdx.length - COMPACT_KEEP;
-    if (dropCount <= 0) return apiMessages;
-    const copy = apiMessages.slice();
     for (let k = 0; k < dropCount; k++) {
-      copy[toolIdx[k]] = { ...copy[toolIdx[k]], content: "[tool output omitted to save context]" };
+      apiMessages[toolIdx[k]] = { ...apiMessages[toolIdx[k]], content: "[tool output omitted to save context]" };
     }
-    return copy;
   }
 
   private async autoCompress(token: number): Promise<void> {

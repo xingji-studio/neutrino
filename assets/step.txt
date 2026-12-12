@@ -1,14 +1,11 @@
-You are executing step {{index}} of {{total}} of the plan below. Do this step
-and nothing else: no later step, and no rewriting of earlier ones. Stop as soon
-as this step is finished and verified.
-
-Plan agreed with the user:
-{{plan}}
+You are executing step {{index}} of {{total}} in the plan above. Focus on this
+step and the checks needed for its result. Leave later work for its own step.
+If finish_standard_task is available and current evidence covers the entire
+original request, submit it for independent review as soon as the work is ready.
 
 Current step {{index}}: {{step}}
 {{detail}}
 
-End with one short paragraph: what you did, which files changed, and the evidence
-(command output, test result, render) that shows it works. If the step cannot be
-done as written, say precisely what blocks it instead of doing something else —
-the user sees this and can re-plan.
+For an intermediate handoff, write one short paragraph describing what you did,
+which files changed, and the evidence for the current step. If the step is
+blocked, report the specific blocker so the user can re-plan.

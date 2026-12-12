@@ -205,6 +205,8 @@ By default, these limits are shared by delegated agents and all their descendant
 | `task_max_requests` | 128 | Actual model requests; one is reserved for reporting |
 | `task_max_tools` | 256 | Executed tool calls, including delegated calls |
 | `task_max_tokens` | 2000000 | Shared input/output token capacity, reserved before requests |
+| `task_max_output_tokens` | 16384 | Per-response ceiling for main execution and Standard review, bounded by model context |
+| `task_review_reserve_tokens` | 0 | Share of the Standard `"task"` budget reserved for independent review |
 | `task_timeout_ms` | 1800000 | Shared deadline from first delegation; from turn start in `"task"` mode |
 
 `task_max_tokens` counts cumulative input/output usage across requests, including repeatedly sent history; it is separate from the model's context window. A child exceeding a budget reports the specific limit and lets the main agent continue locally. In `"task"` mode, reaching a limit ends the turn with a partial report that includes recent context, verification evidence and numeric stop diagnostics.
@@ -257,7 +259,7 @@ A few environment variables override flags:
 
 Every tool call is classified before it runs.
 
-| Class | Examples | Default behaviour |
+| Class | Examples | Behaviour in Request Approval mode |
 | --- | --- | --- |
 | Routine | `npm run build`, `git status`, reading or writing inside the project | Runs without asking |
 | High | `sudo`, `chmod`, package installs, `git push`, `curl`, inline `python -c`, any path outside the working directory | Asks the user |
@@ -280,11 +282,12 @@ Two phrases in your message change the policy for that conversation:
 
 | Phrase in the prompt | Effect |
 | --- | --- |
-| `无需审批` | High-risk calls run without asking. Delete-class calls still ask. |
+| `无需审批` | High-risk calls run directly. Delete-class calls follow the configured approval policy. |
 | `我已知悉风险，同意给予完整权限，无需任何审批` | Nothing asks, including delete-class calls. |
 
-The one-row **Request Approval / Auto Approval** button above the main menu's
-version label sets and remembers the default for new conversations. Each terminal
+New configurations use **Auto Approval** for new conversations. The one-row
+**Request Approval / Auto Approval** button above the main menu's version
+label sets and remembers the user's preference for new conversations. Each terminal
 conversation has its own button above the input (or **Ctrl+A**), and each browser
 conversation has a switch in its controls. The conversation's choice is saved
 with its history and synced between terminal and browser. Writing `自动审批` or
@@ -313,9 +316,9 @@ from summaries and tool output, so short follow-ups keep their task context.
 Queued messages take effect on the next turn. Denied tool results include the
 reviewed user request and recent user requests for diagnosis.
 
-Automatic approval of delete-class commands is behind a switch in **Settings →
-Extreme-risk auto-approval**, which is **off by default**: while it is off,
-delete-class calls always go to a human even in **Auto Approval** mode.
+Delete-class automatic review is enabled by default in **Auto Approval** mode.
+Turn off **Settings → Extreme-risk auto-approval** to require a human decision
+for delete-class calls in that mode.
 
 With the switch on, a delete-class call is reviewed **three separate times**.
 Each round is the usual pair of independent reviewers; the rounds run one after

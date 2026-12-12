@@ -68,7 +68,7 @@ async function openStoredSession(source: SessionData, selection: ModelSelection 
 }
 
 export function registerRecoveredSession(source: SessionData, mode: Mode): void {
-  const result = resumeSession(source, undefined, mode);
+  const result = resumeSession(source, undefined, mode, { preserveActiveGoal: true });
   if (!result.ok) return;
   const key = result.session.start();
   webSessions.set(key, result.session);

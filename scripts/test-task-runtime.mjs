@@ -328,9 +328,10 @@ try {
   for (const kind of ["web", "terminal"]) {
     const owner = kind === "web" ? new WebSession({ id: "approval-deadline", provider: "Fixture", model: model.name, intensity: "High", cwd: home, messages: [] }, model) : new ChatScreen();
     if (kind === "terminal") owner.app = { state: { approval: null }, render() {}, showToast() {} };
+    owner.liveSetApprovalMode("request");
     const runtime = new TaskRuntime({ request: "Inspect with manual approval", cwd: home, limits: { durationMs: 100 } });
     const watchdog = setTimeout(() => {}, 1000);
-    const decision = await runtime.run(() => owner.requestApproval("read_file", { path: path.join(home, "..", "outside.txt"), reason: "Read requested evidence" }, { prompt: "Inspect with manual approval", priorUserRequests: [], context: "" }));
+    const decision = await runtime.run(() => owner.requestApproval("read_file", { path: path.join(home, ".git", "config"), reason: "Read requested evidence" }, { prompt: "Inspect with manual approval", priorUserRequests: [], context: "" }));
     clearTimeout(watchdog);
     assert.equal(runtime.signal.aborted, true);
     assert.equal(decision.approved, false);

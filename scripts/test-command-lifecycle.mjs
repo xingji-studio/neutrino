@@ -25,6 +25,71 @@ assert.match(await startCommand(command(hello), dir, new AbortController().signa
 const eof = script("eof.cjs", "process.stdin.resume();process.stdin.on('end',()=>console.log('EOF received'))");
 assert.match(await startCommand(command(eof), dir, new AbortController().signal).done, /EOF received/);
 
+const project = fs.mkdtempSync(path.join(dir, "project-"));
+const checkDirectory = fs.mkdirSync(path.join(project, "variant with spaces"), { recursive: true });
+const writeFromCwd = script("verify-cwd.cjs", "require('node:fs').writeFileSync('fixture-result', 'checked')");
+assert.equal(await executeTool("run_command", { command: command(writeFromCwd), cwd: path.basename(checkDirectory) }, project), "(no output)");
+assert.equal(fs.readFileSync(path.join(checkDirectory, "fixture-result"), "utf8"), "checked");
+assert.match(await executeTool("run_command", { command: command(writeFromCwd), cwd: "missing variant" }, project), /Nothing ran/);
+assert.match(await executeTool("run_command", { command: command(writeFromCwd), cwd: ".." }, project), /outside the project directory/);
+assert.equal(fs.existsSync(path.join(project, "fixture-result")), false, "invalid cwd never falls back to project root");
+const confined = new TaskRuntime({ request: "Work only inside the current project directory", cwd: project });
+await confined.run(async () => {
+  confined.assertTool("run_command", { command: "cat ../example.txt", cwd: checkDirectory });
+  assert.throws(() => confined.assertTool("run_command", { command: "cat ../../outside.txt", cwd: checkDirectory }), /outside the explicitly confined workspace/);
+  assert.throws(() => confined.assertTool("run_command", { command: "echo test", cwd: "missing variant" }), /Nothing ran/);
+});
+confined.finish("completed");
+const { assessToolCall } = await import("../dist/llm/risk.js");
+assert.equal(assessToolCall("run_command", { command: "cat ../example.txt", cwd: checkDirectory }, project), null);
+assert.equal(assessToolCall("run_command", { command: "cat ../../outside.txt", cwd: checkDirectory }, project)?.level, "high");
+assert.equal(assessToolCall("run_command", { command: "rm -f fixture-result", cwd: checkDirectory }, project)?.level, "extreme");
+const outsideAlias = path.join(project, "outside-alias");
+fs.symlinkSync(dir, outsideAlias, process.platform === "win32" ? "junction" : "dir");
+assert.match(await executeTool("run_command", { command: command(writeFromCwd), cwd: outsideAlias }, project), /outside the project directory/);
+fs.unlinkSync(outsideAlias);
+console.log("PASS explicit command cwd binds the process, scope checks, and approval risk to the same directory");
+
+const standardChecks = new TaskRuntime({ request: "Build and verify the fixture.", cwd: project, executionMode: "standard" });
+await standardChecks.run(async () => {
+  for (const command of [
+    "npx tsc -p tsconfig.json --noEmit 2>&1 | head -30",
+    "git diff --stat && npx jest src/example.test.ts 2>&1 | tail -15",
+    "npm test || echo ignored",
+    process.platform === "win32" ? "npm run build & echo ignored" : "npm run build; echo ignored",
+  ]) {
+    assert.throws(() => standardChecks.assertTool("run_command", { command }), /hide its exit status/);
+  }
+  for (const [command, retry] of [
+    ["cd /app && npx tsc --noEmit -p tsconfig.json 2>&1 | head -40", "cd /app && npx tsc --noEmit -p tsconfig.json"],
+    ["git diff --stat && npx jest src/example.test.ts 2>&1 | tail -15", "git diff --stat && npx jest src/example.test.ts"],
+    ["cd /app && npm run check 2>&1 | tail -20", "cd /app && npm run check"],
+  ]) {
+    assert.throws(() => standardChecks.assertTool("run_command", { command }), error =>
+      error.code === "check_command_status" && error.message.includes(`pass ${JSON.stringify(retry)} as command`));
+  }
+  assert.throws(() => standardChecks.assertTool("run_command", { command: "npm test | tee test.log | head -30" }), error =>
+    error.code === "check_command_status" && !error.message.includes("as command"));
+  for (const command of [
+    "git status | head -20",
+    "npm run build && git diff --stat | head -20",
+    "node -e \"console.log('npm test | tail')\"",
+  ]) {
+    assert.doesNotThrow(() => standardChecks.assertTool("run_command", { command }));
+  }
+  const compiler = "node fixture-build.cjs";
+  fs.writeFileSync(path.join(project, "package.json"), JSON.stringify({ name: "build-status-fixture", scripts: { build: compiler, check: compiler } }));
+  fs.writeFileSync(path.join(project, "fixture-build.cjs"), "console.error('fixture compiler error'); process.exit(7);");
+  const direct = await executeTool("run_command", { command: "npm run build" }, project);
+  assert.match(direct, /fixture compiler error[\s\S]*\[exit code: 7\]/);
+  const check = await standardChecks.tool("run_command", { command: "npm run check" },
+    () => executeTool("run_command", { command: "npm run check" }, project));
+  assert.match(check, /fixture compiler error[\s\S]*\[exit code: 7\]/);
+  assert.equal(standardChecks.evidence.at(-1).status, "failed");
+});
+standardChecks.finish("completed");
+console.log("PASS Standard rejects masked build and test statuses and preserves direct compiler failures and ordinary pipelines");
+
 // The shell and launcher exit before the worker. It retains their stdio and
 // attempts a write after cancellation. This runs on Windows as well as POSIX.
 const ready = path.join(dir, "ready"), late = path.join(dir, "late");

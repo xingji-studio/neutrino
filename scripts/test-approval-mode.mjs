@@ -6,9 +6,10 @@ import path from "node:path";
 import vm from "node:vm";
 
 const testHome = fs.mkdtempSync(path.join(os.tmpdir(), "neutrino-approval-mode-"));
+process.env.NEUTRINO_HOME = path.join(testHome, ".neutrino");
 const originalHomedir = os.homedir;
 os.homedir = () => testHome;
-const { loadConfig, saveConfig, loadSession } = await import("../dist/config.js");
+const { CONFIG_FILE, loadConfig, saveConfig, loadSession } = await import("../dist/config.js");
 const { defaultState } = await import("../dist/state.js");
 const { Buffer } = await import("../dist/terminal/buffer.js");
 const { StartScreen } = await import("../dist/screens/start.js");
@@ -19,6 +20,7 @@ const { ApprovalGate } = await import("../dist/llm/approval.js");
 const { LLMClient } = await import("../dist/llm/client.js");
 const { hub } = await import("../dist/web/hub.js");
 const { startWebServer } = await import("../dist/web/server.js");
+const { getWebSettings, updateWebSettings } = await import("../dist/web/settings.js");
 const originalComplete = LLMClient.prototype.complete;
 const model = { name: "test-model", url: "https://unused.invalid/v1", api_key: "test", supports_streaming: true };
 let reviews = 0;
@@ -42,6 +44,24 @@ const request = {
 };
 
 try {
+  const freshProConfig = loadConfig("pro");
+  assert.equal(freshProConfig.approval_mode, "auto");
+  assert.equal(freshProConfig.auto_approve_extreme_risk, true);
+  assert.equal(fs.existsSync(CONFIG_FILE), false, "reading Pro defaults does not create the Standard file");
+  const freshConfig = getWebSettings().settings;
+  assert.equal(freshConfig.approval_mode, "auto");
+  assert.equal(freshConfig.auto_approve_extreme_risk, true);
+
+  saveConfig({ approval_mode: "request", auto_approve_extreme_risk: false });
+  for (const mode of ["standard", "pro"]) {
+    assert.equal(loadConfig(mode).approval_mode, "request");
+    assert.equal(loadConfig(mode).auto_approve_extreme_risk, false);
+  }
+  fs.writeFileSync(CONFIG_FILE, '{"approval_mode":', "utf8");
+  for (const mode of ["standard", "pro"]) {
+    assert.equal(loadConfig(mode).approval_mode, "request", "unreadable settings fall back to manual approval");
+    assert.equal(loadConfig(mode).auto_approve_extreme_risk, false);
+  }
   saveConfig({ approval_mode: "request", auto_approve_extreme_risk: true });
 
   for (const prompt of ["自动审批", "自动批准", "不要自动审批"]) {
@@ -106,7 +126,7 @@ try {
   assert.equal(loadConfig().approval_mode, "request");
 
   for (const kind of ["tui", "web"]) {
-    saveConfig({ ...loadConfig(), approval_mode: "auto" });
+    saveConfig({ auto_title: false });
     let agent;
     if (kind === "tui") {
       agent = new ChatScreen();
@@ -119,7 +139,23 @@ try {
     }
     active.push(agent);
     const liveKey = hub.register(agent);
-    assert.equal(hub.snapshot(liveKey).approvalMode, "auto", "new conversations inherit menu mode");
+    assert.equal(hub.snapshot(liveKey).approvalMode, "auto", "new conversations inherit automatic approval with a partial config");
+    const deletion = { command: "rm -rf disposable-fixture", reason: "remove the disposable test fixture" };
+    const automaticDeletion = agent.requestApproval("run_command", deletion);
+    assert.equal(hub.snapshot(liveKey).approval, null);
+    const deletionDecision = await automaticDeletion;
+    assert.equal(deletionDecision.source, "ai");
+    assert.equal(deletionDecision.votes.length, 6, "delete-class review uses three independent pairs");
+
+    updateWebSettings({ settings: { auto_approve_extreme_risk: false } }, kind === "web" ? "pro" : "standard");
+    assert.equal(getWebSettings().settings.auto_approve_extreme_risk, false);
+    assert.equal(loadConfig("pro").auto_approve_extreme_risk, false);
+    const manualDeletion = agent.requestApproval("run_command", deletion);
+    const pendingDeletion = hub.snapshot(liveKey).approval;
+    assert.equal(pendingDeletion?.level, "extreme");
+    assert.equal(agent.liveApprove(false, pendingDeletion.id), true);
+    assert.equal((await manualDeletion).source, "human");
+
     assert.equal(hub.setApprovalMode(liveKey, "request"), true);
     assert.equal(loadConfig().approval_mode, "auto", "session changes preserve the default");
     const waiting = agent.requestApproval("run_command", {

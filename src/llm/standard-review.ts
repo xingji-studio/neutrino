@@ -5,8 +5,9 @@ export interface ReviewGroup { id: string; requirement_ids: string[]; evidence_i
 
 /** Small reviews stay single-pass. Partition large ones by shared evidence and risk,
  * then require an additional global independent verdict over the complete request. */
-export function standardReviewGroups(requirements: ReviewRequirement[], checks: ReviewCheck[], evidence: Array<{ id: string; result: string; arguments: string }>): ReviewGroup[] {
-  const size = JSON.stringify(evidence).length;
+export function standardReviewGroups(requirements: ReviewRequirement[], checks: ReviewCheck[],
+  evidence: Array<{ id: string; result: string; arguments: string }>, sharedCheckerSourceSize = 0): ReviewGroup[] {
+  const size = JSON.stringify(evidence).length + sharedCheckerSourceSize;
   if (!requirements.length || size < 12_000) return [];
   if (requirements.length === 1) {
     if (evidence.length < 2) return [];

@@ -477,11 +477,13 @@ The reviewer uses the current turn's captured user request and earlier user
 messages; queued input belongs to the next turn. Expand a denied tool result
 to inspect the user requests that were reviewed.
 
-Use the **Request Approval / Auto Approval** switch in each conversation's
-controls to choose human approval or independent AI review. The choice is saved
-with the conversation and synced with the terminal. `自动审批` / `自动批准` in
-prompt text no longer changes this mode. Delete-class automatic review still
-requires **Settings → Extreme-risk auto-approval**. Each pending call receives two
+New configurations start conversations in **Auto Approval**. Use the **Request
+Approval / Auto Approval** switch in each conversation to choose human approval
+or independent AI review. The choice is saved with the conversation and synced
+with the terminal. `自动审批` / `自动批准` in prompt text no longer changes this mode.
+Delete-class automatic review is enabled by default. Turn off
+**Settings → Extreme-risk auto-approval** to require a human for that class.
+Each round uses two
 independent safety assessments. A round passes at an average safety score of
 60/100; task relevance has no weight or ordinary minimum. Only an extreme,
 obvious task mismatch independently confirmed with evidence by both reviewers

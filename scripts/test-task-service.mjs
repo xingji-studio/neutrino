@@ -51,13 +51,16 @@ if (process.argv.includes("--blocked-service")) {
     req.on("end", async () => {
       const body = JSON.parse(raw);
       const input = body.messages.filter(m => m.role === "user").at(-1)?.content ?? "";
-      const marker = input.split(" ")[0];
+      const goalCheck = body.messages[0]?.content?.startsWith("You are the goal completion checker.");
+      const marker = goalCheck ? "GOAL_CHECKPOINT" : input.split(" ")[0];
       counts.set(marker, (counts.get(marker) ?? 0) + 1);
       if (gates.has(marker)) await gates.get(marker).promise;
       if (res.destroyed) return;
       res.writeHead(200, { "Content-Type": "text/event-stream" });
       const command = "node -e \"require('node:fs').writeFileSync('command-pid.txt',String(process.pid));require('node:fs').appendFileSync('effect.txt','x');setTimeout(()=>{},30000)\"";
-      const delta = marker === "APPROVAL_GATE" && !body.messages.some(m => m.role === "tool")
+      const delta = goalCheck
+        ? { content: JSON.stringify({ status: "completed", reason: "The example and the follow-up are verified." }) }
+        : marker === "APPROVAL_GATE" && !body.messages.some(m => m.role === "tool")
         ? { tool_calls: [{ index: 0, id: "approval-one", function: { name: "run_command", arguments: JSON.stringify({ command: "git clean -fdx __never_execute__", reason: "Test the explicitly requested isolated approval gate" }) } }] }
         : marker === "UNKNOWN_COMMAND" && !body.messages.some(m => m.role === "tool")
         ? { tool_calls: [{ index: 0, id: "command-one", function: { name: "run_command", arguments: JSON.stringify({ command, reason: "Run the requested isolated command fixture" }) } }] }
@@ -67,7 +70,8 @@ if (process.argv.includes("--blocked-service")) {
   });
   fake.on("connection", socket => { sockets.add(socket); socket.on("close", () => sockets.delete(socket)); });
   await new Promise(resolve => fake.listen(0, "127.0.0.1", resolve));
-  const { saveModels, saveConfig, loadSession, saveSession } = await import("../dist/config.js");
+  const { saveModels, saveConfig, loadSession, saveSession, sessionDir } = await import("../dist/config.js");
+  const { TaskRuntime } = await import("../dist/llm/runtime.js");
   const { TaskClient, ensureTaskService, readTaskService } = await import("../dist/tasks/service.js");
   const { startWebServer } = await import("../dist/web/server.js");
   const { ChatScreen } = await import("../dist/screens/chat.js");
@@ -155,15 +159,66 @@ if (process.argv.includes("--blocked-service")) {
     await until(() => counts.get("SAFE_RECOVERY") === 1, "first model attempt");
     const taskId = recovering.snapshot.task.spec.taskId;
     const sessionId = recovering.snapshot.sessionId;
+    const goalStartGate = gate("GOAL_ORIGINAL");
+    const goalFollowUpGate = gate("GOAL_RECOVERY");
+    const goal = await client();
+    const goalObjective = "GOAL_ORIGINAL verify the example";
+    const followUp = "GOAL_RECOVERY include the updated example";
+    await goal.action("message", { text: `/goal --tokens 250000 ${goalObjective}` });
+    await until(() => counts.get("GOAL_ORIGINAL") === 1, "first goal turn");
+    await goal.action("message", { text: followUp });
+    goalStartGate.release();
+    await until(() => counts.get("GOAL_RECOVERY") === 1, "goal follow-up model attempt");
+    const goalBeforeRestart = await until(() => goal.snapshot?.task?.spec.latestInput === followUp && goal.snapshot, "saved goal follow-up");
+    assert.equal(goalBeforeRestart.goal.status, "active");
+    const goalJournal = path.join(sessionDir("standard"), "tasks", goalBeforeRestart.sessionId, "controller", "events.jsonl");
+    const pendingRequest = fs.readFileSync(goalJournal, "utf8").trim().split("\n").map(JSON.parse)
+      .findLast(row => row.record.attemptId === goalBeforeRestart.task.rootRunId && row.event.type === "model_started");
+    const lostReservation = pendingRequest.event.data.inputTokens + pendingRequest.event.data.outputTokens;
+    assert.ok(lostReservation > 0);
+
+    const queuedId = "queued-before-restart";
+    const queuedRequestId = "accepted-before-restart";
+    const waiting = "RECOVER_QUEUED verify the second example";
+    const previous = new TaskRuntime({ request: "Verify the first example", cwd: fixture,
+      journalDir: path.join(sessionDir("standard"), "tasks", queuedId) });
+    previous.finish("completed");
+    // The prior attempt committed its result. The acknowledged input remains
+    // durable because the executor has not yet started the next attempt.
+    saveSession([
+      { role: "user", content: previous.originalRequest }, { role: "user", content: waiting },
+      { role: "assistant", content: "The first example is verified." },
+    ], model.name, "Fixture", "High", fixture, queuedId, undefined, undefined, "request", undefined,
+    "standard", undefined, "ptc", previous.snapshot(), undefined, "Queued fixture", null,
+    { client_id: "queued-client", input_receipts: [queuedRequestId], pending_input: waiting });
+
     await kill(status.pid);
     recoveryGate.release();
+    goalFollowUpGate.release();
     await until(() => { const next = readTaskService(); if (next && next.pid !== status.pid) { trackService(next); return next; } }, "supervisor restart");
     await until(() => recovering.snapshot?.connection !== "disconnected" && recovering.snapshot?.task?.state === "completed", "safe automatic recovery");
     status = trackService(readTaskService());
     assert.equal(recovering.snapshot.task.spec.taskId, taskId);
     assert.equal(recovering.snapshot.task.spec.objective, "SAFE_RECOVERY keep the original complete objective");
     assert.equal(counts.get("SAFE_RECOVERY"), 2);
+    await until(() => goal.snapshot?.task?.state === "completed" && goal.snapshot?.goal?.status === "completed", "goal follow-up resumed and verified");
+    assert.equal(goal.snapshot.task.spec.taskId, goalBeforeRestart.task.spec.taskId);
+    assert.equal(goal.snapshot.task.spec.latestInput, followUp);
+    assert.equal(goal.snapshot.goal.objective, goalObjective);
+    assert.equal(goal.snapshot.goal.tokensUsed, goalBeforeRestart.goal.tokensUsed + lostReservation + goal.snapshot.task.counts.tokens);
+    assert.equal(counts.get("GOAL_RECOVERY"), 2);
+    assert.equal(counts.get("GOAL_CHECKPOINT"), 1);
     console.log("ok real worker SIGKILL triggers supervised recovery with original task identity");
+
+    const resumedQueue = await client({ sessionId: queuedId });
+    await until(() => counts.get("RECOVER_QUEUED") === 1 && resumedQueue.snapshot?.task?.state === "completed", "accepted queued input after worker restart");
+    assert.notEqual(resumedQueue.snapshot.task.spec.taskId, previous.snapshot().spec.taskId);
+    assert.equal(resumedQueue.snapshot.task.spec.latestInput, waiting);
+    assert.equal(loadSession(queuedId).pending_input, null);
+    await resumedQueue.action("message", { text: waiting, request_id: queuedRequestId });
+    assert.equal(counts.get("RECOVER_QUEUED"), 1);
+    assert.equal(resumedQueue.snapshot.messages.filter(message => message.role === "user" && message.content === waiting).length, 1);
+    console.log("ok a queued receipt survives worker restart and its message executes once after the completed attempt");
 
     const receipt = "durable-message-id";
     await recovering.action("message", { text: "RECEIPT once", request_id: receipt });

@@ -78,12 +78,87 @@ function deferred() {
   assert.equal(plan.parsePlan("- only one bullet"), null, "a single step is an answer, not a plan");
   assert.equal(plan.parsePlan("[Error: 401 unauthorized]"), null, "a failed planner answer is not a plan");
   assert.equal(plan.parsePlan('{"steps": []}'), null, "an empty plan is not a plan");
+  const singleGroup = { title: "Connect and test the public route", kind: "implement", targets: ["src/entry.ts", "src/route.ts"],
+    detail: "Exercise the route using its actual public entry point." };
+  const oneStep = plan.resolveStandardPlan(JSON.stringify({ steps: [singleGroup] }), "Implement the route and verify it.", ".");
+  assert.deepEqual(oneStep.steps, [{ ...singleGroup, status: "pending" }]);
+  assert.equal(plan.resolveStandardPlan("- only one bullet", "Respond to the request.", "."), null);
+  assert.equal(plan.resolveStandardPlan('{"steps":[', "Implement the route and verify it.", "."), null);
 
   const many = plan.parsePlan(JSON.stringify({ steps: Array.from({ length: 30 }, (_, i) => `step ${i}`) }));
   assert.equal(many.steps.length, plan.PLAN_MAX_STEPS, "the step count is bounded");
 
   assert.equal(plan.parsePlan('{"steps": [{"title": "  spaced   out  "}, {"title": "two"}]}').steps[0].title, "spaced out",
     "titles are folded into one line");
+}
+
+{
+  const shared = { kind: "implement", work_group: "public dispatch" };
+  const request = "Expose a working public dispatch route and verify it independently.";
+  const steps = [
+    { title: "Wire the exported dispatch route", targets: ["src/entry.ts"], acceptance_criteria: ["Import the public route"], ...shared },
+    { title: "Connect the route to its handler", targets: ["src/handler.ts"], acceptance_criteria: ["Call the route in a smoke check"], ...shared },
+    { title: "Implement a separate reporting field", kind: "implement", work_group: "reporting", targets: ["src/handler.ts"] },
+    { title: "Run independent acceptance", kind: "verify", independent: true },
+  ];
+  const parsed = plan.parsePlan(JSON.stringify({ steps }));
+  const compact = plan.coalesceStandardPlan(parsed, request);
+  assert.equal(compact.steps.length, 3);
+  assert.equal(parsed.steps.length, 4, "coalescing preserves the original plan object");
+  assert.deepEqual(compact.steps[0].targets, ["src/entry.ts", "src/handler.ts"]);
+  assert.ok(compact.steps[0].detail.includes("Connect the route to its handler"));
+  const directive = plan.renderStepDirective("Current step: {{step}}\n{{detail}}", compact, 0);
+  assert.match(directive, /Import the public route[\s\S]*Call the route in a smoke check/);
+  assert.equal(compact.steps[1].title, steps[2].title);
+  assert.equal(compact.steps[2].independent, true);
+  assert.equal(plan.coalesceStandardPlan(parsed, "1. Wire the route\n2. Connect the handler separately"), parsed);
+  const unknown = plan.normalizePlan({ steps: [steps[0], { ...steps[1], targets: [] }] });
+  assert.equal(plan.coalesceStandardPlan(unknown, request).steps.length, 2);
+  const dependent = plan.normalizePlan({ steps: [{ ...steps[0], id: "entry" }, { ...steps[1], dependsOn: ["entry"] }] });
+  assert.equal(plan.coalesceStandardPlan(dependent, request), dependent);
+}
+
+{
+  const request = "Implement the public initializer on a branch from main, test it and commit the changes.";
+  const preparation = { title: "Create feature branch from main and inspect initialization internals", kind: "deliver",
+    detail: "Create the feature branch from main and read the initializer sources." };
+  const implementation = { title: "Implement the public initializer", kind: "implement", work_group: "initializer", targets: ["src/init.ts"],
+    acceptance_criteria: ["The exported initializer returns the configured value"] };
+  const focused = { title: "Run the focused public check", kind: "implement", work_group: "initializer", targets: ["test/init.test.ts"] };
+  const verification = { title: "Run independent acceptance", kind: "verify", independent: true };
+  const parsed = plan.normalizePlan({ steps: [preparation, implementation, focused, verification] });
+  const merged = plan.coalesceStandardPlan(parsed, request);
+  assert.equal(merged.steps.length, 2);
+  assert.equal(parsed.steps.length, 4);
+  assert.equal(merged.steps[0].title, implementation.title);
+  assert.equal(merged.steps[0].kind, "implement");
+  const directive = plan.renderStepDirective("Current step: {{step}}\n{{detail}}", merged, 0);
+  assert.match(directive, /1\. Create feature branch[\s\S]*Verify the current branch before editing[\s\S]*2\. Implement the public initializer[\s\S]*3\. Run the focused public check/);
+  assert.match(directive, /exported initializer returns the configured value/);
+  assert.equal(merged.steps[1].independent, true);
+
+  const separate = plan.coalesceStandardPlan(parsed, `${request} After inspection, wait for\nmy confirmation before editing.`);
+  assert.equal(separate.steps[0].title, preparation.title);
+  const independent = plan.normalizePlan({ steps: [{ ...preparation, independent: true }, implementation] });
+  assert.equal(plan.coalesceStandardPlan(independent, request).steps.length, 2);
+  const branchOnly = plan.normalizePlan({ steps: [{ ...preparation, title: "Create a branch from main" }, implementation] });
+  assert.equal(plan.coalesceStandardPlan(branchOnly, request).steps.length, 2);
+  const delivery = { title: "Run the suite and commit changes", kind: "deliver" };
+  const linked = plan.normalizePlan({ steps: [
+    { title: "Inspect supporting modules", kind: "inspect" }, branchOnly.steps[0], implementation,
+    { title: "Add regression cases", kind: "implement", targets: ["test/api.ts"] }, delivery, verification,
+  ] });
+  const ordered = plan.coalesceStandardPlan(linked, request);
+  assert.equal(ordered.steps.length, 2);
+  assert.match(ordered.steps[0].detail, /Inspect supporting modules[\s\S]*Create a branch[\s\S]*Implement the public initializer[\s\S]*Add regression cases[\s\S]*commit changes/);
+  assert.deepEqual(ordered.steps[0].targets, ["src/init.ts", "test/api.ts"]);
+  assert.equal(ordered.steps[1].independent, true);
+  assert.equal(plan.coalesceStandardPlan(linked, request + " Make separate commits.").steps.length, 6);
+  assert.equal(plan.coalesceStandardPlan(linked, request + " Wait for approval before editing.").steps.length, 6);
+  assert.equal(plan.coalesceStandardPlan(linked, "Implement the public initializer.").steps.length, 6);
+  const chinese = plan.normalizePlan({ steps: [{ ...preparation, title: "从主分支创建功能分支并检查初始化源码" }, implementation] });
+  assert.equal(plan.coalesceStandardPlan(chinese, "在新的功能分支上实现并验证初始化功能").steps.length, 1);
+  assert.equal(plan.coalesceStandardPlan(chinese, "先检查并等待我确认，然后再编辑源码").steps.length, 2);
 }
 
 // ---------------------------------------------------------------------------
@@ -263,15 +338,17 @@ const PLAN_JSON = JSON.stringify({
 const calls = [];
 let scripted = [];
 const originalStream = LLMClient.prototype.streamTurn;
-LLMClient.prototype.streamTurn = async function* (messages, tools) {
+LLMClient.prototype.streamTurn = async function* (messages, tools, options) {
   this.toolCalls = [];
   this.outcome = { status: "completed" };
   // Keep this suite's call list focused on planner/worker UI transitions.
   if (isStandardFixtureReview(messages)) { yield standardFixtureAssessment; return; }
-  calls.push({ messages: JSON.parse(JSON.stringify(messages)), tools: (tools ?? []).length });
-  const next = scripted.shift() ?? { text: "ok" };
+  calls.push({ messages: JSON.parse(JSON.stringify(messages)), tools: (tools ?? []).length, maxOutputTokens: options?.maxOutputTokens });
+  const next = scripted.shift();
+  if (!next) throw new Error("Unexpected model request in the plan fixture");
   if (next.gate) await next.gate;
   if (next.throw) throw next.throw;
+  if (next.outcome) this.outcome = next.outcome;
   const finish = standardFixtureFinish(messages, tools, next.text);
   if (finish) { this.toolCalls = [finish]; return; }
   yield next.text;
@@ -323,9 +400,10 @@ try {
       { text: "STEP-THREE-REPLY" },
     ];
 
-    screen.liveSend("Build the case from box.png, then model the monitor and animate the camera");
+    screen.liveSend("Describe the case, then explain the monitor design and camera movement");
     await waitFor(() => screen.plan?.steps[1]?.status === "active", "the second step to start");
 
+    assert.match(calls[0].messages[0].content, /"kind": "implement", "targets": \["path\/to\/file"\]/);
     // The plan so far, straight from the state machine.
     assert.deepEqual(screen.plan.steps.map((step) => step.status), ["done", "active", "pending"]);
     assert.equal(screen.plan.steps[0].detail, "match the size in the reference", "details survive parsing");
@@ -368,9 +446,15 @@ try {
     assert.equal(calls[0].tools, 0, "the planner gets no tools: it only writes the plan");
     for (let i = 1; i <= 3; i++) {
       assert.ok(calls[i].tools > 0, `step ${i} runs with the tools`);
-      assert.ok(calls[i].messages[0].content.includes(`step ${i} of 3`), `step ${i} is told which step it is`);
-      assert.ok(calls[i].messages[0].content.includes("Model the monitor from vision.jpg"), `step ${i} sees the plan`);
-      assert.ok(calls[i].messages.some((m) => m.content?.includes("Plan · 3 steps")), `step ${i} sees the plan message`);
+      const handoff = calls[i].messages.at(-1).content;
+      assert.ok(handoff.includes(`step ${i} of 3`), `step ${i} is told which step it is`);
+      assert.equal(calls[i].messages.filter(m => m.content?.startsWith("Plan · 3 steps")).length, 1);
+      assert.equal(calls[i].messages.some(m => m.content?.includes("2. Model the monitor from vision.jpg")), true);
+      assert.doesNotMatch(handoff, /Working plan:/);
+      if (i > 1) {
+        assert.equal(calls[i].tools, calls[i - 1].tools);
+        assert.deepEqual(calls[i].messages.slice(0, -2), calls[i - 1].messages, "handoff appends to the previous prompt");
+      }
     }
 
     // On screen: every node is finished and drawn dark.
@@ -404,7 +488,7 @@ try {
   {
     calls.length = 0;
     const screen = makeScreen();
-    scripted = [{ text: "I would simply answer, but here is a paragraph." }];
+    scripted = [{ text: "I would simply answer, but here is a paragraph." }, { text: "ok" }];
     screen.liveSend("say hello, then say goodbye");
     await waitFor(() => !screen.busy, "the unplanned turn to finish");
     assert.equal(screen.plan, null, "no plan is invented");
@@ -413,6 +497,28 @@ try {
     assert.ok(!text.includes("Plan · "), "no plan message is added");
     assert.ok(text.includes("ok"), "the worker answered the request itself");
     console.log("ok tui: an unusable plan falls back to a plain turn");
+  }
+
+  {
+    calls.length = 0;
+    saveConfig({ plan_first: true, task_budget_scope: "task", task_max_tokens: 100_000,
+      task_review_reserve_tokens: 20_000, task_max_output_tokens: 16_384 });
+    const screen = makeScreen();
+    const request = "Describe the case, then explain the monitor design with the supplied materials.";
+    scripted = [{ text: '{"steps":[', outcome: { status: "failed", error: { code: "output_limit", message: "Planner budget reached" } } },
+      { text: "The full request can be handled in this turn." }];
+    screen.liveSend(request);
+    await waitFor(() => !screen.busy, "the planner output limit to fall back");
+    assert.equal(screen.plan, null);
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0].tools, 0);
+    assert.equal(calls[0].maxOutputTokens, 8192);
+    assert.ok(calls[1].tools > 0);
+    assert.equal(calls[1].maxOutputTokens, 16_384);
+    assert.ok(calls[1].messages.some(message => message.role === "user" && message.content === request));
+    assert.doesNotMatch(textOf(draw(screen)), /Planner budget reached/);
+    saveConfig({ plan_first: true });
+    console.log("ok tui: capped planner truncation keeps the full request and normal executor budget");
   }
 
   // 5c. Planning can be turned off, by config and by the environment.
@@ -446,15 +552,15 @@ try {
     saveConfig({ plan_first: true });
     delete process.env.NEUTRINO_PLAN;
     const screen = makeScreen();
-    scripted = [{ text: "All 42 tests pass." }];
-    screen.liveSend("Run the test suite.");
+    scripted = [{ text: "The case is a compact rectangular enclosure." }];
+    screen.liveSend("Describe the case in one sentence.");
     await waitFor(() => !screen.busy, "the simple turn to finish");
     assert.equal(calls.length, 1, "a one-action request costs one model call, not two");
     assert.equal(screen.plan, null, "and no plan is invented for it");
     const text = textOf(draw(screen));
     assert.ok(!text.includes("Plan · "), "no plan rows are shown");
     assert.ok(!text.includes("**Plan**"), "and no plan message is written");
-    assert.ok(text.includes("All 42 tests pass."), "the answer is there");
+    assert.ok(text.includes("compact rectangular enclosure"), "the answer is there");
     console.log("ok tui: a simple request runs in one pass, without the planner");
   }
 
@@ -534,7 +640,7 @@ try {
     session.start();
     try {
       scripted = [{ text: PLAN_JSON }, { text: "one" }, { text: "two" }, { text: "three" }];
-      session.liveSend("build the scene, then animate the camera");
+      session.liveSend("Describe the scene, then explain the camera movement");
       await waitFor(() => session.liveSnapshot().busy, "the web turn to start");
       await waitFor(() => !session.liveSnapshot().busy, "the web turn to finish");
 
@@ -545,6 +651,12 @@ try {
       assert.ok(snapshot.messages.some((message) => message.content?.includes("Plan · 3 steps")),
         "the plan message is part of the transcript");
       assert.equal(calls.length, 4, "the browser plans once and runs three steps");
+      for (let i = 2; i <= 3; i++) {
+        assert.deepEqual(calls[i].messages.slice(0, -2), calls[i - 1].messages, "the Web handoff keeps the previous prompt");
+        assert.match(calls[i].messages.at(-1).content, new RegExp(`step ${i} of 3`));
+        assert.equal(calls[i].messages.filter(m => m.content?.startsWith("Plan · 3 steps")).length, 1);
+        assert.doesNotMatch(calls[i].messages.at(-1).content, /Working plan:/);
+      }
 
       const saved = loadSession("plan-web");
       assert.equal(saved.plan.steps.length, 3, "the browser session saves the plan too");

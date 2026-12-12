@@ -68,6 +68,7 @@ function close(agent) {
 }
 const literalCurrent = prompt => JSON.parse(prompt.match(/CURRENT USER REQUEST \(literal, for this turn\):\n([^\n]*)/)[1]);
 const earlierUsers = prompt => JSON.parse(prompt.match(/EARLIER USER REQUESTS \(chronological, reference only\):\n([^\n]*)/)[1]);
+const promptText = prompt => typeof prompt === 'string' ? prompt : prompt.map(message => message.content).join('\n');
 
 try {
   saveConfig({ approval_mode: "auto", auto_approve_extreme_risk: true, context_compress_threshold: 0 });
@@ -88,7 +89,7 @@ try {
       const sent = [];
       let rounds = 0;
       LLMClient.prototype.complete = async (system, prompt) => {
-        reviews.push({ system, prompt });
+        reviews.push({ system, prompt: promptText(prompt) });
         return '{"approve":false,"reason":"fixture denial"}';
       };
       LLMClient.prototype.streamTurn = async function* (messages) {
@@ -100,9 +101,9 @@ try {
           if (queuedAt === "stream") await barrier.promise;
           this.toolCalls = Array.from({ length: 3 }, (_, index) => ({
             id: `probe-${index}`, name: "read_file",
-            // Missing, outside-project paths force review; denials must prevent execution.
+            // A missing sensitive path forces review even when the test temp directory is inside the project.
             arguments: JSON.stringify({
-              path: path.join(testHome, `probe-${index}.txt`),
+              path: path.join(testHome, `.env.probe-${index}`),
               reason: "inspect the probe file the follow-up mentions",
             }),
           }));
@@ -116,10 +117,13 @@ try {
       barrier.resolve();
       await waitFor(() => !agent.liveMeta().busy && !agent.liveMeta().queued, "both turns completed");
 
-      assert.equal(reviews.length, 6, `${kind}: three separate calls must each receive two reviews`);
+      const tools = loadSession(agent.sessionId).messages.filter(message => message.role === "tool").slice(-3);
+      assert.equal(reviews.length, 6, `${kind}: three separate calls must each receive two reviews. ${tools.map(tool => tool.result).join(' ')}`);
       for (const { system, prompt } of reviews) {
         assert.equal(literalCurrent(prompt), followUp);
         assert.ok(earlierUsers(prompt).includes(task), "tool volume and compression must not hide the original task");
+        assert.ok(prompt.indexOf("CURRENT USER REQUEST") < prompt.indexOf("EARLIER USER REQUESTS"),
+          "the literal current request stays at the start of the reviewer input");
         assert.ok(!prompt.includes(queued), "queued messages belong to the next turn");
         assert.match(system, /later explicit\s+cancellation, restriction or task change supersedes/);
         assert.match(system, /prior reviewer verdicts must not redefine user intent/);
@@ -128,7 +132,6 @@ try {
         "model and reviewer must use the same turn even when input arrives during compression");
       assert.ok(!sent[0].some(message => message.content === queued));
       assert.ok(sent.at(-1).some(message => message.content === queued));
-      const tools = loadSession(agent.sessionId).messages.filter(message => message.role === "tool").slice(-3);
       for (const tool of tools) {
         assert.match(tool.result, /Not executed: approval denied/);
         assert.ok(tool.result.includes(`Reviewed current user request: ${JSON.stringify(followUp)}`));
@@ -174,6 +177,7 @@ try {
   for (const prompt of seen) {
     assert.equal(literalCurrent(prompt), longPrompt);
     assert.ok(earlierUsers(prompt).includes(task));
+    assert.ok(prompt.indexOf("CURRENT USER REQUEST") < prompt.indexOf("EARLIER USER REQUESTS"));
   }
   seen.length = 0;
   const { context: _captured, ...legacyRequest } = request;

@@ -51,8 +51,9 @@ try {
 
   delete process.env.NEUTRINO_SEARCH_PROXY;
   process.env.http_proxy = proxyUrl;
-  process.env.HTTP_PROXY = "http://127.0.0.1:1";
-  assert.equal(await request("http://does-not-exist.invalid/"), "through proxy", "lowercase takes precedence");
+  // Windows exposes one environment key for either spelling.
+  if (process.platform !== "win32") process.env.HTTP_PROXY = "http://127.0.0.1:1";
+  assert.equal(await request("http://does-not-exist.invalid/"), "through proxy", "the configured proxy is used");
   process.env.no_proxy = "127.0.0.1";
   const beforeBypass = requests.length;
   assert.equal(await request(targetUrl), "direct");

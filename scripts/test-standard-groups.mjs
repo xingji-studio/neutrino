@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { standardReviewPayload } from './standard-fixture.mjs';
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'neutrino-standard-groups-'));
 process.env.NEUTRINO_HOME = path.join(root, 'home');
 process.env.NEUTRINO_PLUGIN_HOME = path.join(root, 'plugins');
@@ -16,6 +17,7 @@ const { standardReviewGroups } = await import('../dist/llm/standard-review.js');
 const { parsePlan, coalesceStandardPlan } = await import('../dist/llm/plan.js');
 const { readFileRange, fileHash } = await import('../dist/llm/editing.js');
 const { executeTool } = await import('../dist/llm/tools.js');
+const { markPromptDispatched } = await import('../dist/llm/prompt-cache.js');
 const results = { external_provider_requests: 0, cases: [], measurements: {}, driver_results: [] };
 const pass = name => { results.cases.push({ name, passed: true }); console.log('PASS', name); };
 const delay = ms => new Promise(r => setTimeout(r, ms));
@@ -24,7 +26,7 @@ const run = (r, name, args) => r.tool(name, args, () => executeTool(name, args, 
 const finishArgs = (task, ids, artifacts) => ({ status: 'completed', report: 'Local implementation and actual checks verified', artifact_paths: artifacts, unresolved: [],
   checks: task.state.requirements.map((r, i) => ({ requirement_id: r.id, detail: 'Actual local checker and current artifact contents', evidence_ids: [ids[i % ids.length]] })) });
 const reviewOptions = fn => ({ capacity: 1_000_000, createClient: () => ({ outcome: { status: 'completed' }, usage: { prompt: 11, completion: 6, total: 17 },
-  async complete(system, body, options) { assert.match(system, /FULL ORIGINAL REQUEST/); assert.equal(options.maxOutputTokens, 16384); return JSON.stringify(await fn(JSON.parse(body), this)); } }) });
+  async complete(system, body, options) { assert.match(system, /FULL ORIGINAL REQUEST/); assert.equal(options.maxOutputTokens, 16384); return JSON.stringify(await fn(standardReviewPayload(body), this, system, body, options)); } }) });
 const inspect = r => args => r.tool('read_file', args, () => executeTool('read_file', args, r.cwd));
 const planned = { goal: 'Implement and verify the complete transformation', steps: [
   { title: 'Inspect module', kind: 'inspect', targets: ['module.mjs'], detail: 'Preserve every public branch' },
@@ -68,13 +70,99 @@ try {
   assert.doesNotMatch(cache.read(large, largeHash, 151, 160).content, /already inspected/);
   pass('same-version CRLF pages join with original proof IDs; stale, incomplete and fabricated observations cannot answer reads');
 
+  const commandRuntime = new TaskRuntime({ cwd: root, request: 'Implement and verify the command output reuse.',
+    executionMode: 'standard', budgetScope: 'task', reviewReserve: 10_000,
+    limits: { tokens: 1_000_000, modelRequests: 20, toolCalls: 20 } });
+  const commandTask = new StandardTask(commandRuntime);
+  const commandOutput = Array.from({ length: 12 }, (_, i) => `row-${String(i).padStart(2, '0')}: ${'observed assertion '.repeat(2)}`).join('\n');
+  let firstCommand;
+  await commandRuntime.run(async () => {
+    firstCommand = commandRuntime.recordTool('run_command', { command: 'node inspect.cjs' }, commandOutput, 'completed');
+    const firstMessage = commandTask.modelToolMessage({ name: firstCommand.name, result: firstCommand.result,
+      evidenceId: firstCommand.id, executionStatus: firstCommand.status }, 'command-first', []);
+    assert.ok(firstMessage.content.includes(commandOutput), 'the source command output was visible before compaction');
+    const nextCommand = commandRuntime.recordTool('run_command', { command: 'node inspect.cjs' }, commandOutput, 'completed');
+    const beforeDispatch = commandTask.modelToolMessage({ name: nextCommand.name, result: nextCommand.result,
+      evidenceId: nextCommand.id, executionStatus: nextCommand.status }, 'command-next', []);
+    assert.ok(beforeDispatch.content.includes(commandOutput), 'an output not yet sent to the model cannot be referenced');
+    markPromptDispatched([firstMessage]);
+    const afterCheckpoint = commandTask.modelToolMessage({ name: nextCommand.name, result: nextCommand.result,
+      evidenceId: nextCommand.id, executionStatus: nextCommand.status }, 'command-next-retry', []);
+    assert.ok(afterCheckpoint.content.includes(`Output lines 1-12 match lines 1-12 of task evidence ${firstCommand.id}.`),
+      'a compacted-away successful output remains a source for exact references');
+    const full = JSON.parse(commandTask.readEvidence({ evidence_id: firstCommand.id, field: 'result', offset: 0, length: 12_000 }));
+    assert.equal(full.content, commandOutput, 'the referenced record remains exactly retrievable');
+
+    const failed = commandRuntime.recordTool('run_command', { command: 'node inspect.cjs' }, commandOutput, 'failed');
+    const failedMessage = commandTask.modelToolMessage({ name: failed.name, result: failed.result,
+      evidenceId: failed.id, executionStatus: failed.status }, 'command-failed', []);
+    assert.ok(failedMessage.content.includes(commandOutput), 'failed command output stays fully visible when it fits');
+    assert.doesNotMatch(failedMessage.content, /Output lines \d+-\d+ match/);
+
+    const checkOutput = Array.from({ length: 8 }, (_, i) => `check-row-${i}: ${'assertion detail '.repeat(2)}`).join('\n');
+    const firstCheck = commandRuntime.recordTool('run_task_check', { command: 'node verify.cjs' }, JSON.stringify({
+      check_id: 'check-first', passed: true, declared_dependencies: { 'verify.cjs': 'a'.repeat(64) }, result: checkOutput,
+    }), 'completed');
+    const firstCheckMessage = commandTask.modelToolMessage({ name: firstCheck.name, result: firstCheck.result,
+      evidenceId: firstCheck.id, executionStatus: firstCheck.status }, 'check-first', []);
+    markPromptDispatched([firstCheckMessage]);
+    const nextCheck = commandRuntime.recordTool('run_task_check', { command: 'node verify.cjs' }, JSON.stringify({
+      check_id: 'check-second', passed: true, declared_dependencies: { 'verify.cjs': 'a'.repeat(64) }, result: checkOutput,
+    }), 'completed');
+    const nextCheckMessage = commandTask.modelToolMessage({ name: nextCheck.name, result: nextCheck.result,
+      evidenceId: nextCheck.id, executionStatus: nextCheck.status }, 'check-second', []);
+    assert.ok(nextCheckMessage.content.includes(`Output lines 1-8 match lines 1-8 of task evidence ${firstCheck.id}.`),
+      'successful checker output also survives context compression');
+  });
+  commandRuntime.finish('partial');
+  pass('successful command output references survive context compression; failed output and exact evidence remain available');
+
+  const ordinaryRuntime = new TaskRuntime({ cwd: root, request: 'Implement and verify command output reuse without a review reserve.',
+    executionMode: 'standard', budgetScope: 'task', limits: { tokens: 1_000_000, modelRequests: 20, toolCalls: 20 } });
+  const ordinaryTask = new StandardTask(ordinaryRuntime);
+  const ordinaryOutput = Array.from({ length: 12 }, (_, i) => `ordinary-row-${i}: ${'current assertion result '.repeat(2)}`).join('\n');
+  await ordinaryRuntime.run(async () => {
+    const first = ordinaryRuntime.recordTool('run_command', { command: 'node inspect.cjs' }, ordinaryOutput, 'completed');
+    const firstMessage = ordinaryTask.modelToolMessage({ name: first.name, result: first.result,
+      evidenceId: first.id, executionStatus: first.status }, first.id, []);
+    markPromptDispatched([firstMessage]);
+    const second = ordinaryRuntime.recordTool('run_command', { command: 'node inspect.cjs' }, ordinaryOutput, 'completed');
+    const secondMessage = ordinaryTask.modelToolMessage({ name: second.name, result: second.result,
+      evidenceId: second.id, executionStatus: second.status }, second.id, []);
+    assert.ok(secondMessage.content.includes(`Output lines 1-12 match lines 1-12 of task evidence ${first.id}.`),
+      'output reuse works when no independent-review token reserve is configured');
+
+    const checkOutput = Array.from({ length: 8 }, (_, i) => `ordinary-check-${i}: ${'assertion detail '.repeat(2)}`).join('\n');
+    const dependencies = { 'verify.cjs': 'c'.repeat(64), 'value.json': 'd'.repeat(64) };
+    const firstCheck = ordinaryRuntime.recordTool('run_task_check', { command: 'node verify.cjs' }, JSON.stringify({
+      check_id: 'ordinary-check-one', passed: true, declared_dependencies: dependencies, result: checkOutput,
+    }), 'completed');
+    const firstCheckMessage = ordinaryTask.modelToolMessage({ name: firstCheck.name, result: firstCheck.result,
+      evidenceId: firstCheck.id, executionStatus: firstCheck.status }, firstCheck.id, []);
+    assert.deepEqual(JSON.parse(firstCheckMessage.content.split('\n[Task evidence: ')[0]).declared_dependencies, dependencies,
+      'ordinary mode retains complete checker dependency hashes');
+    markPromptDispatched([firstCheckMessage]);
+    const secondCheck = ordinaryRuntime.recordTool('run_task_check', { command: 'node verify.cjs' }, JSON.stringify({
+      check_id: 'ordinary-check-two', passed: true, declared_dependencies: dependencies, result: checkOutput,
+    }), 'completed');
+    const secondCheckMessage = ordinaryTask.modelToolMessage({ name: secondCheck.name, result: secondCheck.result,
+      evidenceId: secondCheck.id, executionStatus: secondCheck.status }, secondCheck.id, []);
+    const shownCheck = JSON.parse(secondCheckMessage.content.split('\n[Task evidence: ')[0]);
+    assert.deepEqual(shownCheck.declared_dependencies, dependencies);
+    assert.ok(secondCheckMessage.content.includes(`Output lines 1-8 match lines 1-8 of task evidence ${firstCheck.id}.`));
+  });
+  ordinaryRuntime.finish('partial');
+  pass('successful command and check reuse also works without a review reserve while retaining full dependency hashes');
+
   async function complex(label, callback, extra = {}) {
     const dir = path.join(root, label); fs.mkdirSync(dir);
     fs.writeFileSync(path.join(dir, 'output.json'), JSON.stringify({ answer: 42, publicName: 'Ada', metadata: ['public'] }, null, 2) + '\n');
     fs.writeFileSync(path.join(dir, 'oracle.cjs'), `const assert=require('node:assert/strict'),fs=require('node:fs');const q=JSON.parse(fs.readFileSync('output.json','utf8'));assert.equal(q.answer,42);assert.equal(q.publicName,'Ada');console.log('oracle passed '+process.argv[2]+' '+ 'observed assertion '.repeat(190));`);
     const request = ['Preserve the public numeric answer.', 'Preserve the public display name.', 'Keep metadata public and never embed private contents or local paths.',
-      'Preserve the actual output format.', 'Verify compatible alternate input behavior.', 'Keep the entry command compatible.', 'Inspect all derived content, including nested metadata.', 'Retain the required independent validation.'].join('\n\n');
-    const runtime = new TaskRuntime({ cwd: dir, request, limits: { tokens: 2_000_000, modelRequests: 100, toolCalls: 100, ...extra.limits } });
+      'Preserve the actual output format.', 'Verify compatible alternate input behavior.', 'Keep the entry command compatible.', 'Inspect all derived content, including nested metadata.', 'Retain the required independent validation.',
+      ...(extra.reviewReserve ? ['Do not use online solutions or hints specific to this task.'] : [])].join('\n\n');
+    const runtime = new TaskRuntime({ cwd: dir, request, limits: { tokens: 2_000_000, modelRequests: 100, toolCalls: 100, ...extra.limits },
+      ...(extra.reviewReserve ? { executionMode: 'standard', budgetScope: 'task', reviewReserve: extra.reviewReserve } : {}) });
     const task = new StandardTask(runtime); let ids = [];
     await runtime.run(async () => {
       await run(runtime, 'read_file', { path: 'output.json', start_line: 1, end_line: 20 });
@@ -84,18 +172,29 @@ try {
     return task;
   }
   let active = 0, peak = 0, finished = 0, usage = 0; const payloads = [];
+  let sharedSystem, sharedBodyPrefix;
   await complex('group-success', async ({ request, runtime, task, args }) => {
-    const options = reviewOptions(async data => {
+    const options = reviewOptions(async (data, _client, system, body) => {
+      const prefix = body[0].content;
+      assert.equal(body[0].role, 'user');
+      assert.equal(JSON.parse(body[1].content).review_phase, data.review_phase);
+      sharedSystem ??= system;
+      sharedBodyPrefix ??= prefix;
+      assert.equal(system, sharedSystem, 'all review phases send the same system policy');
+      assert.equal(prefix, sharedBodyPrefix);
+      assert.ok(prefix.includes('"original_request":') && prefix.includes('"requirements":') && prefix.includes('"artifacts":'));
       active++; peak = Math.max(peak, active); payloads.push(data); await delay(8); active--;
       assert.equal(data.original_request, request); assert.equal(data.requirements.length, 8);
       if (data.review_phase === 'focused') {
         assert.ok(data.checks.every(c => data.focus_requirement_ids.includes(c.id)));
         const needed = new Set(data.checks.flatMap(c => c.evidence_ids));
-        assert.deepEqual(new Set(data.evidence.map(e => e.id)), needed); finished++;
+        const supplied = [...data.evidence, ...(data.shared_evidence ?? [])];
+        assert.deepEqual(new Set(supplied.map(e => e.id)), needed); finished++;
       } else { assert.equal(finished, 2); assert.equal(data.review_phase, 'global'); assert.equal(data.independent_group_results.length, 2); assert.ok(data.evidence.every(e => e.result === undefined)); }
       return accept;
     }); options.onUsage = q => { usage += q.total; };
-    assert.equal((await task.finish(args, options)).completed, true);
+    const result = await task.finish(args, options);
+    assert.equal(result.completed, true, result.feedback);
     assert.equal(task.state.reviewGroups, 2); assert.equal(task.state.reviewRequests, 3);
     assert.ok(task.state.requirements.every(r => r.verified));
     const focused = payloads.filter(p => p.review_phase === 'focused');
@@ -106,6 +205,103 @@ try {
   });
   assert.equal(peak, 2); assert.equal(usage, 51);
   pass('complex independent reviews run at most two in parallel; every whole requirement and the final global verdict remain mandatory');
+
+  await complex('group-prefill', async ({ task, args }) => {
+    const order = [];
+    let firstContent = false;
+    let firstReturned = false;
+    let peerStarted = false;
+    let notifyPeer;
+    const peer = new Promise(resolve => { notifyPeer = resolve; });
+    const options = reviewOptions(async (data, _client, _system, _body, hooks) => {
+      order.push(data.focus_group_id ?? data.review_phase);
+      if (data.focus_group_id === 'group1') {
+        await delay(10);
+        assert.equal(peerStarted, false, 'the second request waits for the shared input to be processed');
+        firstContent = true;
+        hooks.onFirstContent();
+        await peer;
+        firstReturned = true;
+      } else if (data.focus_group_id === 'group2') {
+        peerStarted = true;
+        notifyPeer();
+        assert.equal(firstContent, true);
+        assert.equal(firstReturned, false, 'the two independent verdicts still generate concurrently');
+      } else {
+        assert.equal(data.independent_group_results.length, 2);
+        assert.equal(hooks.onFirstContent, undefined);
+      }
+      return accept;
+    });
+    const makeClient = options.createClient;
+    options.createClient = () => Object.assign(makeClient(), { provider: 'DeepSeek', model: { supports_streaming: true } });
+    const result = await task.finish(args, options);
+    assert.equal(result.completed, true, result.feedback);
+    assert.deepEqual(order, ['group1', 'group2', 'global']);
+    assert.equal(task.state.reviewRequests, 3);
+  }, { reviewReserve: 500_000 });
+  pass('DeepSeek starts the second focused review after first content while retaining parallel verdicts and the global gate');
+
+  await complex('bounded-operation-audit', async ({ runtime, task, args }) => {
+    // Audit the actual recorded arguments without executing the synthetic calls.
+    // An old denial must still be discoverable after the detail window expires.
+    const denied = runtime.recordTool('web_search', { query: 'synthetic audit fixture' }, 'not executed', 'denied');
+    const target = runtime.recordTool('run_command', { command: 'first ' + 'long command '.repeat(50) + 'last' }, 'command failed', 'failed');
+    const additionalOperations = Array.from({ length: 16 }, (_, index) => runtime.recordTool('run_command', {
+      command: `recorded fixture ${index}: ${'observe output '.repeat(25)}`,
+    }, 'synthetic command record', 'completed'));
+    for (let i = 0; i < 79; i++) runtime.recordTool('read_file', { path: `fixture-${i}` }, 'missing fixture', 'denied');
+    const originalIndex = runtime.evidence.map(entry => entry.status === 'completed' ? entry.name : [entry.name, entry.status]);
+    const targetOperation = runtime.evidence.indexOf(target) + 1;
+    const deniedOperation = runtime.evidence.indexOf(denied) + 1;
+    const turns = new Map(), prompts = new Map();
+    let sharedAuditPrefix;
+    const options = reviewOptions(async (data, _client, _system, body) => {
+      assert.equal(data.original_request, runtime.originalRequest);
+      assert.deepEqual(data.requirements, task.state.requirements.map(({ id, text }, index) =>
+        ({ id, original_item: index + 1, starts_with: text.slice(0, 64) })));
+      assert.deepEqual(data.operation_index, originalIndex);
+      assert.equal(data.operation_audit, undefined);
+      const auditsOperations = data.review_phase === 'global' || data.checks.some(check => check.constraint_audit);
+      if (auditsOperations) {
+        assert.deepEqual(data.operation_details.map(([operation]) => operation),
+          [targetOperation, ...additionalOperations.map(entry => runtime.evidence.indexOf(entry) + 1)]);
+        assert.match(data.operation_details[0][1], /first .*….*last/);
+        assert.ok(data.cited_operation_arguments.every(([id]) => id !== denied.id));
+        assert.deepEqual(JSON.parse(body[1].content), { operation_details: data.operation_details });
+        assert.equal(JSON.parse(body[2].content).operation_details, undefined);
+        sharedAuditPrefix ??= body.slice(0, 2);
+        assert.deepEqual(body.slice(0, 2), sharedAuditPrefix,
+          'focused audit and global audit have byte-identical evidence before their phase instructions');
+      } else {
+        assert.equal(data.operation_details, undefined);
+        assert.equal(body.length, 2, 'a focused review without a ledger audit receives only its own proof');
+      }
+      const key = data.focus_group_id ?? data.review_phase;
+      const prior = turns.get(key) ?? 0;
+      turns.set(key, prior + 1);
+      if (!auditsOperations) return accept;
+      if (!prior) {
+        prompts.set(key, body);
+        return { read_requests: [{ operation: targetOperation, field: 'arguments', length: 2000 }, { operation: deniedOperation, field: 'arguments' }],
+          reason: 'Inspect the entire command and the older denial outside the detail window' };
+      }
+      assert.deepEqual(body.slice(0, -2), prompts.get(key));
+      const [command, earlierDenial] = data.inspections.map(read => JSON.parse(read.content));
+      assert.equal(command.id, target.id);
+      assert.deepEqual(JSON.parse(command.content), target.arguments);
+      assert.equal(earlierDenial.id, denied.id);
+      assert.deepEqual(JSON.parse(earlierDenial.content), denied.arguments);
+      return accept;
+    });
+    const result = await task.finish(args, options);
+    assert.equal(result.completed, true, result.feedback);
+    assert.equal(task.state.reviewRequests, 5, 'two independent focused reviews plus final review and two exact reads');
+    results.measurements.audit_review_prefix = { initial_audit_requests: prompts.size,
+      shared_operation_detail_bytes: Buffer.byteLength(sharedAuditPrefix[1].content),
+      review_requests: task.state.reviewRequests };
+  }, { reviewReserve: 300_000 });
+  pass('budgeted review operation numbers resolve to original audit IDs and exact arguments, including older denials');
 
   for (const mode of ['group-reject', 'global-reject', 'truncated', 'cancelled']) {
     await complex(mode, async ({ runtime, task, args }) => {
@@ -139,11 +335,23 @@ try {
   pass('group/global rejection, output limit and cancellation fail closed and drain already dispatched usage');
 
   await complex('group-reads', async ({ runtime, task, args }) => {
-    const turns = new Map(); let physical = 0;
-    const options = reviewOptions(async data => {
+    const turns = new Map(), firstBodies = new Map(); let physical = 0;
+    const options = reviewOptions(async (data, _client, _system, body) => {
       const key = data.focus_requirement_ids?.join(',') ?? 'global', n = (turns.get(key) ?? 0) + 1; turns.set(key, n);
-      if (n === 1) return { read_requests: [{ path: 'output.json', start_line: data.review_phase === 'global' ? 2 : 1, end_line: 4 }], reason: 'Inspect actual current content' };
+      if (n === 1) {
+        firstBodies.set(key, body);
+        const startLine = data.review_phase === 'global' ? 2 : 1;
+        return { read_requests: [
+          { path: 'output.json', start_line: startLine, end_line: 4 },
+          { end_line: 4, start_line: startLine, path: 'output.json' },
+        ], reason: 'Inspect actual current content' };
+      }
       assert.equal(n, 2); assert.equal(data.inspections.length, 1);
+      const firstBody = firstBodies.get(key);
+      assert.deepEqual(body.slice(0, -2), firstBody, 'reading a page preserves the shared and phase-specific messages');
+      assert.equal(body.at(-2).role, 'assistant');
+      assert.equal(body.at(-1).role, 'user');
+      assert.equal(JSON.parse(body.at(-1).content).inspections.length, 1);
       if (data.review_phase === 'global') { const read = JSON.parse(data.inspections[0].content); assert.equal(read.source, 'independent_read_cache'); assert.ok(read.original_evidence_ids.length); }
       else assert.match(data.inspections[0].content, /42/);
       return accept;
@@ -151,9 +359,35 @@ try {
     options.inspect = async q => { physical++; await delay(10); return inspect(runtime)(q); };
     assert.equal((await task.finish(args, options)).completed, true);
     assert.equal(physical, 1); assert.equal(task.state.inspectionReads, 1); assert.equal(task.state.inspectionSharedReads, 1); assert.ok(task.state.inspectionCacheHits >= 1); assert.equal(task.state.reviewRequests, 6);
-    results.measurements.shared_reads = { requested_pages: 3, physical_reads: physical, original_evidence_ids_retained: true, review_requests: task.state.reviewRequests };
+    results.measurements.shared_reads = { requested_pages: 6, physical_reads: physical, original_evidence_ids_retained: true, review_requests: task.state.reviewRequests };
   });
-  pass('parallel identical reads share one approved operation; overlapping global rereads use same-SHA observations with original IDs');
+  pass('duplicate reads produce one inspection per phase; parallel and overlapping rereads preserve original IDs');
+
+  await complex('staged-reads', async ({ runtime, task, args }) => {
+    const turns = new Map(), continued = new Map();
+    const options = reviewOptions((data, _client, _system, body) => {
+      if (data.review_phase === 'global') return accept;
+      const key = data.focus_requirement_ids.join(',');
+      const turn = (turns.get(key) ?? 0) + 1;
+      turns.set(key, turn);
+      if (turn === 1) return { read_requests: [{ path: 'output.json', start_line: 1, end_line: 2 }], reason: 'Read the beginning of the output.' };
+      if (turn === 2) {
+        assert.equal(data.inspections.length, 1);
+        continued.set(key, body);
+        return { read_requests: [{ path: 'output.json', start_line: 3, end_line: 4 }], reason: 'The first page identified extra output fields.' };
+      }
+      assert.equal(turn, 3);
+      assert.equal(data.inspections.length, 2);
+      assert.deepEqual(body.slice(0, -2), continued.get(key));
+      assert.equal(JSON.parse(body.at(-1).content).inspections.length, 1);
+      return accept;
+    });
+    options.inspect = inspect(runtime);
+    assert.equal((await task.finish(args, options)).completed, true);
+    assert.deepEqual([...turns.values()], [3, 3]);
+    assert.equal(task.state.reviewRequests, 7);
+  });
+  pass('focused review can follow a newly identified evidence range before the final verdict');
 
   for (const conflict of [false, true]) {
     await complex('scope-' + conflict, async ({ runtime, task, args, dir }) => {
@@ -165,14 +399,16 @@ try {
       const eid = runtime.evidence.at(-1).id; args.checks[0].evidence_ids.push(eid);
       const options = reviewOptions(async data => {
         const bound = data.evidence.find(e => e.id === eid)?.freshness?.binding;
+        assert.deepEqual(data.scope_assessments_required, bound ? [proof.check_id] : []);
         if (bound) { assert.match(bound.checker_source.text, /assert.equal/); return { ...accept, scope_assessments: [{ check_id: proof.check_id, dependencies_complete: true, reason: 'Actual script reads only the captured output and Node built-ins' }] }; }
+        if (data.review_phase === 'global') assert.ok(data.independent_group_results.some(group => group.scope_assessments?.some(a => a.check_id === proof.check_id && a.dependencies_complete)));
         return data.review_phase === 'global' && conflict ? { ...accept, scope_assessments: [{ check_id: proof.check_id, dependencies_complete: false, reason: 'Global scope remains uncertain' }] } : accept;
       });
       const result = await task.finish(args, options); assert.equal(result.completed, !conflict, result.feedback);
       if (conflict) assert.match(result.feedback, /conflicting|incomplete/);
     });
   }
-  pass('focused dependency assessment can support the global check, but a conflicting global assessment always rejects completion');
+  pass('global review receives focused scopes without a redundant assessment obligation and still rejects conflicts');
 
   await complex('global-content-oracle', async ({ dir, runtime, task, args }) => {
     // Public behavior remains correct; the generic confidentiality oracle inspects actual bytes.
@@ -257,7 +493,7 @@ try {
   config.saveModels({ providers: [{ name: 'DeepSeek', models: [model] }] });
   config.saveConfig({ ...config.loadConfig(), selected_provider: 'DeepSeek', selected_model: model.name, selected_intensity: 'Max', plan_first: true, task_budget_scope: 'task', task_max_tokens: 2_000_000, task_max_requests: 100, task_max_tools: 100 });
   process.env.NEUTRINO_PLAN = 'on';
-  const response = (content = '', calls = []) => new Response(`data: ${JSON.stringify({ choices: [{ delta: { content, tool_calls: calls.map((c, index) => ({ index, id: `c-${index}`, type: 'function', function: { name: c.name, arguments: JSON.stringify(c.args) } })) }, finish_reason: 'stop' }], usage: { prompt_tokens: 100, completion_tokens: 80, total_tokens: 180 } })}\n\ndata: [DONE]\n\n`, { headers: { 'Content-Type': 'text/event-stream' } });
+  const response = (content = '', calls = [], finishReason = 'stop') => new Response(`data: ${JSON.stringify({ choices: [{ delta: { content, tool_calls: calls.map((c, index) => ({ index, id: `c-${index}`, type: 'function', function: { name: c.name, arguments: JSON.stringify(c.args) } })) }, finish_reason: finishReason }], usage: { prompt_tokens: 100, completion_tokens: 80, total_tokens: 180 } })}\n\ndata: [DONE]\n\n`, { headers: { 'Content-Type': 'text/event-stream' } });
   const { LLMClient } = await import('../dist/llm/client.js');
   await complex('shared-model-budget', async ({ runtime, task, args }) => {
     let dispatched = 0;
@@ -274,23 +510,41 @@ try {
   }, { limits: { modelRequests: 3 } });
   pass('grouped calls use the actual shared client budget; a missing global-review allowance cannot record completion and reservations settle');
 
-  for (const kind of ['web', 'terminal']) {
-    const dir = path.join(root, 'driver-' + kind); fs.mkdirSync(dir); const file = path.join(dir, 'module.mjs'); fs.writeFileSync(file, 'export const answer = 42;\n');
+  const driverCases = ['web', 'terminal'].flatMap(kind => ['planned', 'early', 'single', 'limit'].map(scenario => ({ kind, scenario })));
+  for (const { kind, scenario } of driverCases) {
+    const early = scenario === 'early';
+    const changed = scenario === 'single' || scenario === 'limit';
+    const dir = path.join(root, `driver-${kind}-${scenario}`); fs.mkdirSync(dir); const file = path.join(dir, 'module.mjs');
+    fs.writeFileSync(file, changed ? 'export const answer = 41;\n' : 'export const answer = 42;\n');
     fs.writeFileSync(path.join(dir, 'verify.cjs'), "import('./module.mjs').then(m=>{require('node:assert/strict').equal(m.answer,42);console.log('verified')})");
-    const request = 'Please plan how to inspect the module, then independently verify its actual answer.';
-    let planning = 0, actors = 0, reviews = 0; const systems = [];
+    const request = changed ? 'Please plan to change the module to export the answer 42, then independently verify the actual export.'
+      : 'Please plan how to inspect the module, then independently verify its actual answer.';
+    let planning = 0, actors = 0, reviews = 0; const actorRequests = [];
     globalThis.fetch = async (url, init) => {
       assert.equal(new URL(String(url)).hostname, 'fixture.invalid');
       const b = JSON.parse(init.body); assert.equal(b.model, model.name); assert.equal(b.reasoning_effort, 'max'); assert.equal(b.thinking.type, 'enabled'); assert.equal(b.max_tokens, 16384);
       const system = b.messages[0].content;
       if (system.includes('independent completion reviewer for Standard')) { reviews++; return response(JSON.stringify(accept)); }
-      if (!b.tools?.length) { planning++; return response(JSON.stringify(planned)); }
-      systems.push(system); actors++;
+      if (!b.tools?.length) {
+        planning++;
+        if (scenario === 'limit') return response('', [], 'length');
+        if (scenario === 'single') return response(JSON.stringify({ steps: [{ title: 'Implement and verify the module export',
+          kind: 'implement', targets: ['module.mjs', 'verify.cjs'], detail: 'Run the fixture against the actual exported binding.' }] }));
+        return response(JSON.stringify(planned));
+      }
+      actorRequests.push(b); actors++;
       const call = (name, args) => ({ name, args: { ...args, reason: 'Verify the actual local fixture' } });
       if (actors === 1) return response('Inspect the original module', [call('read_file', { path: file, start_line: 1, end_line: 2 })]);
-      if (actors === 2) return response('Implementation group ready');
-      if (actors === 3) return response('Run actual required check', [call('run_command', { command: 'node verify.cjs' })]);
-      if (actors === 4) {
+      if (actors === 2 && changed) {
+        const observed = b.messages.find(message => message.role === 'tool' && message.content.includes('answer = 41'));
+        assert.ok(observed);
+        return response('Update the actual exported binding', [call('edit_file', { path: file,
+          expected_sha256: /sha256=([a-f\d]{64})/.exec(observed.content)[1], old_text: 'answer = 41', new_text: 'answer = 42' })]);
+      }
+      if (actors === 2 && !early) return response('Implementation group ready');
+      if (actors === (early ? 2 : 3)) return response('Run actual required check', [call('run_command', { command: 'node verify.cjs' })]);
+      if (actors === (early ? 3 : 4)) {
+        assert.ok(b.tools.some(tool => tool.function.name === 'finish_standard_task'));
         const proof = [...b.messages].reverse().find(m => m.role === 'tool' && m.content.includes('verified')); assert.ok(proof);
         const id = /Task evidence: ([^;]+);/.exec(proof.content)[1];
         return response('', [call('finish_standard_task', finishArgs({ state: { requirements: requirementInventory(request) } }, [id], [file]))]);
@@ -304,17 +558,40 @@ try {
       session.liveSend(request); const stop = Date.now() + 15_000;
       while (session.liveMeta().busy) { assert.ok(Date.now() < stop, 'Planner integration timed out'); await delay(5); }
       const s = session.liveMeta(); assert.equal(s.task.state, 'completed', JSON.stringify(session.messages.slice(-3)));
-      assert.equal(session.plan.steps.length, 2); assert.deepEqual(session.plan.steps.map(s => s.status), ['done', 'done']);
-      assert.equal(planning, 1); assert.equal(actors, 4); assert.equal(reviews, 1);
-      const marker = 'Acceptance inventory (';
-      const prefix = x => x.slice(0, x.indexOf('\n', x.indexOf(marker)));
-      assert.ok(systems.every(s => s.includes(marker))); assert.equal(prefix(systems[0]), prefix(systems[2]));
-      assert.ok(systems[0].indexOf('Original user request and constraints') < systems[0].indexOf('Detail for this step:'));
-      results.driver_results.push({ driver: kind, planned_steps: 5, executed_steps: 2, model_requests: s.task.counts.modelRequests,
-        model: model.name, actual_api_effort: 'max', thinking: 'enabled', output_ceiling: 16384, stable_contract_prefix_bytes: Buffer.byteLength(prefix(systems[0])) });
+      if (scenario === 'limit') assert.equal(session.plan, null);
+      else assert.deepEqual(session.plan.steps.map(s => s.status), scenario === 'single' ? ['done'] : ['done', early ? 'skipped' : 'done']);
+      assert.equal(fs.readFileSync(file, 'utf8'), 'export const answer = 42;\n');
+      assert.equal(planning, 1); assert.equal(actors, early ? 3 : 4); assert.equal(reviews, 1);
+      const system = actorRequests[0].messages[0].content;
+      assert.ok(system.includes('Acceptance inventory (') && system.includes('Original user request and constraints'));
+      const firstActorMessages = actorRequests[0].messages;
+      if (scenario === 'limit') {
+        assert.ok(firstActorMessages.some(message => message.role === 'user' && message.content === request));
+        const notices = firstActorMessages.filter(message => message.content?.startsWith('Neutrino runtime notice'));
+        assert.equal(notices.length, 1);
+        assert.match(notices[0].content, /Planning reached its output limit before producing a usable outline/);
+        assert.ok(!notices[0].content.includes('Detail for this step:'));
+      } else {
+        assert.ok(firstActorMessages.some(message => message.content.includes('Detail for this step:')));
+        const step = firstActorMessages.find(message => message.content.includes('Planner target paths (hints only)'));
+        const targets = JSON.parse(step?.content.split('Planner target paths (hints only)\n')[1]?.split('\n')[0] ?? '[]');
+        assert.deepEqual(targets, session.plan.steps[0].targets);
+      }
+      assert.ok(actorRequests[0].tools.some(tool => tool.function.name === 'finish_standard_task'));
+      for (const [index, current] of actorRequests.entries()) {
+        if (!index) continue;
+        const prior = actorRequests[index - 1];
+        assert.deepEqual(current.tools, prior.tools, 'completion availability does not change the tool schema');
+        assert.deepEqual(current.messages.slice(0, prior.messages.length), prior.messages, 'the provider sees an identical conversation prefix across tools and step handoffs');
+      }
+      results.driver_results.push({ driver: kind, scenario, planned_steps: scenario === 'limit' ? 0 : scenario === 'single' ? 1 : 5,
+        executed_steps: changed ? session.plan?.steps.length ?? 0 : early ? 1 : 2, actual_edit: changed, model_requests: s.task.counts.modelRequests,
+        model: model.name, actual_api_effort: 'max', thinking: 'enabled', output_ceiling: 16384, stable_contract_prefix_bytes: Buffer.byteLength(system) });
     } finally { kind === 'web' ? session.dispose() : session.onDeactivate(); }
   }
   pass('Web and TUI execute the coalesced plan; fixed contract prefix, full original request, actual API Max and 16384 output ceiling remain intact');
+  pass('Web and TUI can submit current whole-task evidence before the last plan step and stop only after independent acceptance');
+  pass('Web and TUI deliver a typed one-step plan and recover from an exhausted planner with an actual edit, check and independent verdict');
   results.passed = true;
   if (process.env.NEUTRINO_STANDARD_GROUPS_RESULTS) fs.writeFileSync(process.env.NEUTRINO_STANDARD_GROUPS_RESULTS, JSON.stringify(results, null, 2) + '\n');
   console.log('STANDARD GROUPED REVIEW REGRESSION PASSED; external providers=0');

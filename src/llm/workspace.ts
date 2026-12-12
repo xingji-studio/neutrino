@@ -21,14 +21,32 @@ function canonical(input: string): string {
     const parent = path.dirname(cursor); if (parent === cursor) break;
     tail.unshift(path.basename(cursor)); cursor = parent;
   }
-  const resolved = path.join(fs.realpathSync(cursor), ...tail);
+  const resolved = path.join(fs.realpathSync.native(cursor), ...tail);
   return process.platform === "win32" ? resolved.toLowerCase() : resolved;
 }
-function confined(target: string, cwd: string): boolean {
+function confined(target: string, cwd: string, workspace = cwd): boolean {
   if (process.platform !== "win32" && /^[A-Za-z]:[\\/]/.test(target)) return false;
   const expanded = target === "~" || /^~[\\/]/.test(target) ? path.join(os.homedir(), target.slice(1)) : target;
-  const relative = path.relative(canonical(cwd), canonical(path.resolve(cwd, expanded)));
+  const relative = path.relative(canonical(workspace), canonical(path.resolve(cwd, expanded)));
   return relative === "" || (!path.isAbsolute(relative) && relative !== ".." && !relative.startsWith(`..${path.sep}`));
+}
+
+/** Resolve an explicit process directory before approving or starting the command. */
+export function commandWorkingDirectory(value: unknown, workspace: string): string {
+  if (value === undefined) return workspace;
+  if (typeof value !== "string" || !value.trim()) throw new Error("Command cwd must be an existing project directory. Nothing ran.");
+  const target = path.resolve(workspace, value);
+  let directory: string;
+  try {
+    directory = fs.realpathSync.native(target);
+  } catch {
+    throw new Error(`Command cwd ${JSON.stringify(value)} could not be resolved. Nothing ran.`);
+  }
+  if (!confined(directory, workspace)) {
+    throw new Error(`Command cwd ${JSON.stringify(value)} is outside the project directory. Nothing ran.`);
+  }
+  if (!fs.statSync(directory).isDirectory()) throw new Error(`Command cwd ${JSON.stringify(value)} is not a directory. Nothing ran.`);
+  return directory;
 }
 
 const pathLike = (value: string): boolean => /^(?:\/(?!\/|\*)|[A-Za-z]:[\\/]|\.\.(?:[\\/]|$)|\.[\\/]|~(?:[\\/]|$))/.test(value) ||
@@ -165,7 +183,8 @@ export function commandWorkspacePaths(command: string, cwd = process.cwd(), dept
 }
 
 /** Preflight for declared workspace confinement. Arbitrary programs still require the normal approval gate. */
-export function workspaceViolation(name: string, args: Record<string, unknown>, cwd: string): string | undefined {
+export function workspaceViolation(name: string, args: Record<string, unknown>, workspace: string): string | undefined {
+  const cwd = name === "run_command" ? commandWorkingDirectory(args.cwd, workspace) : workspace;
   const paths = ["write_file", "edit_file", "read_file", "list_files"].includes(name)
     ? [typeof args.path === "string" && args.path.trim() ? args.path : "."]
     : name === "run_command" ? commandWorkspacePaths(String(args.command ?? ""), cwd) : [];
@@ -176,15 +195,15 @@ export function workspaceViolation(name: string, args: Record<string, unknown>, 
       const script = match[1].replace(/^["']|["']$/g, "");
       if (script.startsWith("-") || !/\.(?:c?js|mjs)$/.test(script)) continue;
       try {
-        if (!confined(script, cwd)) { paths.push(script); continue; }
+        if (!confined(script, cwd, workspace)) { paths.push(script); continue; }
         const file = path.resolve(cwd, script);
         if (fs.existsSync(file) && fs.statSync(file).isFile()) paths.push(...programPaths(fs.readFileSync(file, "utf8"), cwd, file));
       } catch { paths.push(script); }
     }
   }
   for (const target of paths) {
-    try { if (confined(target, cwd)) continue; } catch { /* Unresolved paths fail closed. */ }
-    return `Path ${JSON.stringify(target)} is outside the explicitly confined workspace ${JSON.stringify(cwd)}. Nothing ran. Use workspace-relative paths, including helper scripts, and correct only this call; do not replay completed operations.`;
+    try { if (confined(target, cwd, workspace)) continue; } catch { /* Unresolved paths fail closed. */ }
+    return `Path ${JSON.stringify(target)} is outside the explicitly confined workspace ${JSON.stringify(workspace)}. Nothing ran. Use workspace-relative paths, including helper scripts, and correct only this call; do not replay completed operations.`;
   }
   return undefined;
 }

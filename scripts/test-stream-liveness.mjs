@@ -63,6 +63,46 @@ try {
   assert.equal(await consume(complete), "anthropic complete"); assert.equal(complete.outcome.status, "completed");
   console.log("ok Anthropic requires an explicit completed stream as well");
 
+  const stopReason = "model_context_window_exceeded";
+  const partial = [
+    { type: "text", text: "The first color is" },
+    { type: "tool_use", id: "pending-read", name: "read_file", input: { path: "fixture" } },
+  ];
+  for (const supportsStreaming of [true, false]) {
+    const events = [
+      ...partial.map((content_block, index) => ({ type: "content_block_start", index, content_block })),
+      { type: "message_delta", delta: { stop_reason: stopReason } },
+      { type: "message_stop" },
+    ];
+    globalThis.fetch = async () => supportsStreaming
+      ? response(events.map(value => `data: ${JSON.stringify(value)}\n\n`).join(""))
+      : new Response(JSON.stringify({ content: partial, stop_reason: stopReason }), { headers: { "Content-Type": "application/json" } });
+    const client = new LLMClient({ ...model, supports_streaming: supportsStreaming }, "Anthropic", "High");
+    assert.equal(await consume(client), partial[0].text);
+    assert.equal(client.outcome.status, "failed");
+    assert.equal(client.outcome.error.code, "output_limit");
+    assert.match(client.outcome.error.message, /context window limit/);
+    assert.deepEqual(client.toolCalls, []);
+  }
+  console.log("ok Anthropic context-window exhaustion retains partial text and discards tool calls in both response modes");
+
+  for (const supportsStreaming of [true, false]) {
+    const content = "The first color is";
+    const call = { index: 0, id: "unfinished-read", type: "function", function: { name: "read_file", arguments: "{}" } };
+    const choice = { finish_reason: "content_filter" };
+    globalThis.fetch = async () => supportsStreaming
+      ? response(event({ content, tool_calls: [call] }) + `data: ${JSON.stringify({ choices: [choice] })}\n\ndata: [DONE]\n\n`)
+      : new Response(JSON.stringify({ choices: [{ ...choice, message: { content, tool_calls: [call] } }] }), { headers: { "Content-Type": "application/json" } });
+    const client = new LLMClient({ ...model, supports_streaming: supportsStreaming }, "OpenAI", "High");
+    await consume(client);
+    assert.equal(client.finishReason, "content_filter");
+    assert.equal(client.outcome.status, "failed");
+    assert.equal(client.outcome.error.code, "model_refusal");
+    assert.match(client.outcome.error.message, /provider filtered the response/);
+    assert.deepEqual(client.toolCalls, []);
+  }
+  console.log("ok filtered OpenAI responses fail and discard pending tools in both response modes");
+
   globalThis.fetch = async () => response(new ReadableStream({}), { "Content-Type": "application/json" });
   const json = new LLMClient({ ...model, supports_streaming: false }, "Fixture", "High");
   assert.match(await consume(json), /timed out/); assert.equal(json.outcome.status, "failed");

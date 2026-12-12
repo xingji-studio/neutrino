@@ -23,6 +23,21 @@ const cwd = process.cwd();
 eq(assessCommand("npm run build", cwd).reasons.length, 0, "npm run build is routine");
 eq(assessCommand("git status", cwd).reasons.length, 0, "git status is routine");
 eq(assessCommand("node scripts/test.mjs", cwd).reasons.length, 0, "running a script is routine");
+eq(assessToolCall("run_command", { command: "npm test 2>&1 | tail -60" }, cwd), null, "merging standard streams needs no approval");
+eq(assessToolCall("run_command", { command: "npm test 2>&1 > result.log" }, cwd)?.level, "high", "a stream merge does not hide a file redirect");
+eq(assessToolCall("run_command", { command: "npm test 2>&output" }, cwd)?.level, "high", "redirecting to a named destination still requires approval");
+eq(assessToolCall("run_command", { command: "rm -rf build 2>&1" }, cwd)?.level, "extreme", "a stream merge does not hide deletion");
+eq(assessToolCall("run_command", { command: "bun -e 'console.log(1)' 2>&1" }, cwd)?.level, "high", "a stream merge does not hide an inline Bun program");
+eq(assessToolCall("run_command", { command: "bun --eval='console.log(1)' 2>&1" }, cwd)?.level, "high", "Bun's long eval flag also requires approval");
+eq(assessToolCall("run_command", { command: "npx jest 2>&1 | tail -60" }, cwd)?.level, "high", "a stream merge does not hide a potential package fetch");
+if (process.platform !== "win32") {
+  eq(assessToolCall("run_command", { command: "npm test 2> /dev/null | tail -60" }, cwd), null, "the POSIX null sink is routine");
+  eq(assessToolCall("run_command", { command: "npm test 2>/dev/null > result.log" }, cwd)?.level, "high", "discarding stderr does not hide a file redirect");
+  eq(assessToolCall("run_command", { command: "npm test >result.log 2>&1>/dev/null" }, cwd)?.level, "high", "an adjacent ambiguous redirect remains reviewable");
+  eq(assessToolCall("run_command", { command: "npm test 2>/dev/null.backup" }, cwd)?.level, "high", "an arbitrary path with the same prefix is still a file redirect");
+  eq(assessToolCall("run_command", { command: "rm -rf build 2>/dev/null" }, cwd)?.level, "extreme", "discarding stderr does not hide deletion");
+  eq(assessToolCall("run_command", { command: "curl https://example.com 1>/dev/null" }, cwd)?.level, "high", "discarding stdout does not hide a network call");
+}
 
 eq(assessToolCall("run_command", { command: "rm -rf build" }, cwd)?.level, "extreme", "rm is extreme");
 eq(assessToolCall("run_command", { command: "git clean -fdx" }, cwd)?.level, "extreme", "git clean -fdx is extreme");

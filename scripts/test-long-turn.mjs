@@ -13,6 +13,7 @@ process.env.NEUTRINO_PLAN = "off";
 const { ChatScreen } = await import("../dist/screens/chat.js");
 const { WebSession } = await import("../dist/web/session.js");
 const { LLMClient } = await import("../dist/llm/client.js");
+const { markPromptDispatched } = await import("../dist/llm/prompt-cache.js");
 const { loadSession } = await import("../dist/config.js");
 
 const fixture = "long-task fixture contents";
@@ -52,8 +53,7 @@ function create(kind) {
     }, model);
     agent.start();
   }
-  // Force the context threshold so this small fixture exercises the same
-  // protection that a long real-world turn needs near its context limit.
+  // The legacy trimming threshold must not rewrite dispatched Standard history.
   agent.compressThreshold = () => 500;
   active.add(agent);
   return agent;
@@ -68,9 +68,11 @@ function scriptLongTurn(gate, requests) {
   LLMClient.prototype.streamTurn = async function* (messages) {
     rounds++;
     const round = rounds;
+    markPromptDispatched(messages);
     requests.push(structuredClone(messages));
     if (round === 25) await gate.promise;
     this.usage = { prompt: 1000, completion: 5, total: 1005 };
+    this.outcome = { status: "completed" };
     this.reasoningContent = `thinking ${round}`;
     if (round <= 28) {
       this.toolCalls = [{
@@ -111,8 +113,12 @@ try {
       const sent = requests.at(-1);
       const results = sent.filter(m => m.role === "tool");
       assert.equal(results.length, 28);
-      assert.ok(results.slice(0, -4).every(m => m.content === "[tool output omitted to save context]"));
-      assert.ok(results.slice(-4).every(m => m.content === fixture));
+      assert.ok(results.every(m => m.content === fixture));
+      for (let i = 1; i < requests.length; i++) {
+        const previous = requests[i - 1];
+        assert.deepEqual(requests[i].slice(0, previous.length), previous,
+          `${kind}: a routine round extends the dispatched prompt without rewriting it`);
+      }
       for (const result of results) {
         assert.ok(sent.some(m => m.role === "assistant" && m.tool_calls?.some(c => c.id === result.tool_call_id)),
           `${kind}: every retained tool result still has its originating call`);

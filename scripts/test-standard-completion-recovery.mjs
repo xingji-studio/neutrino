@@ -160,6 +160,45 @@ assert.equal(actual.answer,expected.answer);console.log('DEPENDENCY CHECK PASSED
       console.log(`PASS ${kind}: explicit partial preserves the user's language and blocker after rejected attempts`);
     } finally { close(kind, partial); }
 
+    let evidenceCalls = 0, unsupportedReviews = 0;
+    globalThis.fetch = async (url, init) => {
+      assert.equal(new URL(String(url)).hostname, 'fixture.invalid');
+      const body = JSON.parse(init.body);
+      if (body.messages[0].content.includes('independent completion reviewer for Standard')) {
+        unsupportedReviews++;
+        return response(JSON.stringify({ accepted: true, unresolved: [], reason: 'Fixture accepts the claim.' }));
+      }
+      if (++evidenceCalls === 1) return response('', [tool('finish_standard_task', { status: 'completed', report: 'Created status.txt.',
+        artifact_paths: [], unresolved: [], checks: [{ requirement_id: 'r1', detail: 'Read status.txt.', evidence_ids: [] }] })]);
+      assert.match(latest(body, 'Missing, denied or unsuccessful evidence')?.content ?? '', /evidence for r1/);
+      return response('', [tool('finish_standard_task', { status: 'partial', report: 'The requested file is pending.',
+        artifact_paths: [], checks: [], unresolved: ['status.txt was never created.'] })]);
+    };
+    const unsupported = open(kind, dir);
+    try {
+      unsupported.liveSend('Create status.txt with the contents ready and verify it by reading it.');
+      await waitUntil(() => !unsupported.liveMeta().busy);
+      assert.equal(evidenceCalls, 2);
+      assert.equal(unsupportedReviews, 0);
+      assert.equal(unsupported.liveMeta().task.state, 'partial');
+      assert.equal(fs.existsSync(path.join(dir, 'status.txt')), false);
+    } finally { close(kind, unsupported); }
+
+    globalThis.fetch = async url => {
+      assert.equal(new URL(String(url)).hostname, 'fixture.invalid');
+      return response('The first example color is', [tool('read_file', { path: 'module.json' })], 'content_filter');
+    };
+    const filtered = open(kind, dir);
+    try {
+      filtered.liveSend('Name two example colors.');
+      await waitUntil(() => !filtered.liveMeta().busy);
+      assert.equal(filtered.liveMeta().task.state, 'failed');
+      assert.equal(filtered.messages.some(message => message.role === 'tool'), false);
+      assert.match(filtered.messages.at(-1).content, /provider filtered the response/);
+      assert.doesNotMatch(filtered.messages.at(-1).content, /first example color/);
+      console.log(`PASS ${kind}: empty evidence cannot reach independent review and filtered responses end as failures`);
+    } finally { close(kind, filtered); }
+
     // A broken reviewer must settle as pending, without asking the actor to repair working code.
     let pendingActors = 0, pendingReviews = 0;
     const pendingReport = '本地检查结果已记录，等待独立审查。';

@@ -218,6 +218,9 @@ try {
     assert.equal(calls.length, 3);
     assert.match(calls[1].messages[0].content, /Preserve the original goal/);
     assert.ok(calls[1].messages.some(m => m.role === "user" && m.content.includes("new constraint")));
+    const steeredTask = loadSession(steered.liveMeta().sessionId).task_run;
+    assert.equal(steeredTask.spec.latestInput, "Also preserve the new constraint.");
+    assert.match(steeredTask.spec.objective, /Persistent user goal: Preserve the original goal/);
 
     reset([{ text: "Hello." }], [{ status: "completed", reason: "The requested greeting was delivered." }]);
     const standard = makeAgent(kind, "standard");

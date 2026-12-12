@@ -91,7 +91,7 @@ const mock = http.createServer(async (req, res) => {
     else complete("Frontend completed using the backend report.");
   } else if (body.model.endsWith("backend_output_model")) {
     if (!results.length) complete("", [{ index: 0, id: "write-command", type: "function", function: {
-      name: "run_command", arguments: JSON.stringify({ command: "printf pro-success > pro-result.txt", reason: "Write the requested project result" }),
+      name: "run_command", arguments: JSON.stringify({ command: `node -e "require('node:fs').writeFileSync('pro-result.txt', 'pro-success')"`, reason: "Write the requested project result" }),
     } }]);
     else complete("Backend completed and verified.");
   } else complete("Modeling report ready.");

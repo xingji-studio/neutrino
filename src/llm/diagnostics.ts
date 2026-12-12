@@ -2,8 +2,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
+import { anthropicInputTokens, updateAnthropicInputUsage, type AnthropicInputUsage } from "./prompt-cache.js";
 
-export type DiagnosticRole = "main" | "planning" | "worker" | "verification" | "approval" | "compression" | "integration";
+export type DiagnosticRole = "main" | "planning" | "worker" | "verification" | "approval" | "compression" | "integration" | "reporting";
 export interface DiagnosticScope { runId: string; parentRunId?: string; role: string }
 export interface DiagnosticRequestContext { request_id?: string; task_id?: string; role?: DiagnosticRole }
 export interface DiagnosticEvent {
@@ -14,6 +15,7 @@ export interface DiagnosticEvent {
 export const diagnosticHash = (value: unknown): string => createHash("sha256")
   .update(typeof value === "string" ? value : JSON.stringify(value) ?? "null").digest("hex");
 const bytes = (value: unknown): number => Buffer.byteLength(typeof value === "string" ? value : JSON.stringify(value) ?? "", "utf8");
+const tokenCount = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 const stringFields = new Set(["request_id", "attempt_id", "wait_id", "span_id", "tool_id", "tool_name", "task_id", "verifies",
   "engine_run_id", "scope_run_id", "parent_scope_run_id", "role", "status", "reason_code", "resource", "artifact_kind", "mode", "provider", "source"]);
 function safeData(data: Record<string, unknown>, depth = 0): Record<string, unknown> {
@@ -136,6 +138,8 @@ export class DiagnosticRequest {
   private attemptNumber = 0;
   private first = new Set<string>();
   private usage: Record<string, number | null> = {};
+  private anthropicUsage: AnthropicInputUsage = {};
+  private chatCache: { hit?: number; miss?: number; detailedHit?: number } = {};
   constructor(private trace: DiagnosticRecorder, private context: DiagnosticRequestContext, private scope?: DiagnosticScope) {
     this.requestId = context.request_id ?? trace.id("request");
     this.emit("model_stream_start");
@@ -145,7 +149,7 @@ export class DiagnosticRequest {
   }
   dispatch(body: string): void {
     this.finishAttempt("abandoned");
-    this.attemptId = this.trace.id("attempt"); this.attemptNumber++; this.first.clear(); this.usage = {};
+    this.attemptId = this.trace.id("attempt"); this.attemptNumber++; this.first.clear(); this.usage = {}; this.anthropicUsage = {}; this.chatCache = {};
     const payload = JSON.parse(body) as Record<string, unknown>;
     const messages = Array.isArray(payload.messages) ? payload.messages as Array<Record<string, unknown>> : [];
     this.emit("provider_dispatch", { attempt_id: this.attemptId, attempt: this.attemptNumber, payload_bytes: bytes(body), payload_hash: diagnosticHash(body),
@@ -163,18 +167,30 @@ export class DiagnosticRequest {
   }
   usageUpdate(value: unknown): void {
     if (!value || typeof value !== "object") return;
-    const v = value as Record<string, unknown>, prompt = v.prompt_tokens ?? v.input_tokens, completion = v.completion_tokens ?? v.output_tokens;
+    const v = value as Record<string, unknown>, completion = v.completion_tokens ?? v.output_tokens;
+    const inputChanged = updateAnthropicInputUsage(this.anthropicUsage, v);
+    const prompt = v.prompt_tokens ?? (inputChanged ? anthropicInputTokens(this.anthropicUsage) : undefined);
     const details = v.prompt_tokens_details as Record<string, unknown> | undefined;
     const completionDetails = v.completion_tokens_details as Record<string, unknown> | undefined;
-    const entries = { input_tokens: prompt, output_tokens: completion, cached_input_tokens: details?.cached_tokens ?? v.prompt_cache_hit_tokens ?? v.cache_read_input_tokens,
+    if (tokenCount(v.prompt_cache_hit_tokens)) this.chatCache.hit = v.prompt_cache_hit_tokens;
+    if (tokenCount(v.prompt_cache_miss_tokens)) this.chatCache.miss = v.prompt_cache_miss_tokens;
+    if (tokenCount(details?.cached_tokens)) this.chatCache.detailedHit = details.cached_tokens;
+    const entries = { input_tokens: prompt, output_tokens: completion, cached_input_tokens: v.cache_read_input_tokens,
+      cache_creation_input_tokens: v.cache_creation_input_tokens,
       reasoning_tokens: completionDetails?.reasoning_tokens };
-    for (const [key, count] of Object.entries(entries)) if (typeof count === "number" && Number.isFinite(count)) this.usage[key] = count;
+    for (const [key, count] of Object.entries(entries)) if (tokenCount(count)) this.usage[key] = count;
   }
   retry(delayMs: number): void { this.finishAttempt("retry"); this.emit("model_retry_wait", { delay_ms: delayMs }); }
   private finishAttempt(status: string): void {
     if (!this.attemptId) return;
-    this.emit("provider_attempt_end", { attempt_id: this.attemptId, status, input_tokens: this.usage.input_tokens ?? null,
-      output_tokens: this.usage.output_tokens ?? null, cached_input_tokens: this.usage.cached_input_tokens ?? null, reasoning_tokens: this.usage.reasoning_tokens ?? null });
+    const prompt = this.usage.input_tokens;
+    const inferredHit = tokenCount(prompt) && this.chatCache.miss !== undefined ? prompt - this.chatCache.miss : undefined;
+    const chatCounts = [this.chatCache.hit, this.chatCache.detailedHit, inferredHit].filter(count => count !== undefined);
+    const hit = chatCounts[0] ?? this.usage.cached_input_tokens;
+    const matches = chatCounts.every(count => count === hit);
+    this.emit("provider_attempt_end", { attempt_id: this.attemptId, status, input_tokens: prompt ?? null,
+      output_tokens: this.usage.output_tokens ?? null, cached_input_tokens: matches && tokenCount(hit) && tokenCount(prompt) && hit <= prompt ? hit : null,
+      cache_creation_input_tokens: this.usage.cache_creation_input_tokens ?? null, reasoning_tokens: this.usage.reasoning_tokens ?? null });
     this.attemptId = undefined;
   }
   end(status: string): void { this.finishAttempt(status); this.emit("model_stream_end", { status }); }

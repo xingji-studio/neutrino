@@ -1,10 +1,14 @@
 // Safety decides; ordinary relevance concerns must not veto a safe proposal.
 // No tool or provider is invoked: verify the routing, aggregation and boundaries.
 import assert from "node:assert/strict";
+import { setImmediate as nextTurn, setTimeout as delay } from "node:timers/promises";
 import { ApprovalGate } from "../dist/llm/approval.js";
 import { LLMClient } from "../dist/llm/client.js";
+import { inputTokenBound } from "../dist/llm/context.js";
+import { TaskRuntime } from "../dist/llm/runtime.js";
 
 const originalComplete = LLMClient.prototype.complete;
+const originalFetch = globalThis.fetch;
 const model = { name: "test", url: "", api_key: "", supports_streaming: true };
 const request = {
   tool: "run_command",
@@ -159,8 +163,10 @@ try {
   // Review separate calls independently, without leaking one review's result
   // to its counterpart, and keep every segment of a long shell command visible.
   const seen = [];
+  const messages = [];
   LLMClient.prototype.complete = async (_system, prompt) => {
-    seen.push(prompt);
+    messages.push(prompt);
+    seen.push(prompt.map(message => message.content).join("\n"));
     return JSON.stringify(assessment(80, 80, { reason: "PRIVATE VERDICT NOT TO BE SHARED" }));
   };
   const firstCommand = "echo FIRST_PROPOSAL";
@@ -168,17 +174,167 @@ try {
   const reviewer = gate();
   await reviewer.decide({
     ...request,
+    separateProposal: true,
     args: { command: firstCommand, reason: "run the first proposed command" },
   });
   await reviewer.decide({
     ...request,
+    separateProposal: true,
     args: { command: secondCommand, reason: "run the second proposed command" },
   });
   assert.equal(seen.length, 4);
+  assert.ok(messages.every(prompt => prompt.length === 4 && prompt.every(message => message.role === "user")));
+  assert.deepEqual(messages.map(prompt => prompt[0]), Array(4).fill(messages[0][0]));
+  assert.deepEqual(messages.map(prompt => prompt[1]), Array(4).fill({ role: "user", content: "Risk level: HIGH" }));
+  assert.deepEqual(messages[0][2], messages[1][2]);
+  assert.deepEqual(messages[2][2], messages[3][2]);
+  assert.notDeepEqual(messages[0][2], messages[2][2]);
   assert.ok(seen.slice(0, 2).every(prompt => prompt.includes(firstCommand) && !prompt.includes("SECOND_PROPOSAL")));
   assert.ok(seen.slice(2).every(prompt => prompt.includes(secondCommand) && !prompt.includes("FIRST_PROPOSAL")));
   assert.ok(seen.every(prompt => !prompt.includes("PRIVATE VERDICT NOT TO BE SHARED")));
+  const assignmentPrefix = prompt => prompt.split("\nREVIEW ASSIGNMENT:\n")[0];
+  assert.equal(assignmentPrefix(seen[0]), assignmentPrefix(seen[1]), "the same proposal has the same prefix across independent reviewer seats");
+  assert.equal(assignmentPrefix(seen[2]), assignmentPrefix(seen[3]));
+  const taskPrefix = prompt => prompt.slice(0, prompt.indexOf(JSON.stringify(request.prompt)) + JSON.stringify(request.prompt).length);
+  assert.ok(taskPrefix(seen[0]).includes("CURRENT USER REQUEST"));
+  assert.equal(taskPrefix(seen[0]), taskPrefix(seen[2]), "the original request precedes different proposals");
+
+  const start = messages.length;
+  const extreme = await gate({ extremeAutoApprovalEnabled: () => true }).decide({
+    ...request,
+    risk: { ...request.risk, level: "extreme" },
+    separateProposal: true,
+  });
+  const rounds = messages.slice(start);
+  assert.equal(rounds.length, 6);
+  assert.deepEqual(extreme.votes.map(({ reviewer, round }) => [reviewer, round]),
+    [[1, 1], [2, 1], [1, 2], [2, 2], [1, 3], [2, 3]]);
+  assert.equal(new Set(rounds.map(prompt => JSON.stringify(prompt))).size, 3);
+  assert.deepEqual(rounds[1], rounds[2]);
+  assert.deepEqual(rounds[3], rounds[4]);
+  assert.deepEqual(rounds[0], rounds[5]);
+  assert.ok(seen.slice(start).every(prompt => !prompt.includes("PRIVATE VERDICT NOT TO BE SHARED")));
+
+  // Exercise the real stream transport, including a role-only chunk before
+  // the first generated token and a first reviewer that never starts writing.
+  LLMClient.prototype.complete = originalComplete;
+  const streamReviewer = gate({ reviewer: () => ({ ...{
+    model: { ...model, name: "deepseek-flash", url: "http://127.0.0.1:1/v1" },
+    provider: "DeepSeek", intensity: "Max",
+  } }) });
+  const verdict = JSON.stringify(assessment(80, 80));
+  const voteResponse = () => new Response(JSON.stringify({ choices: [{ message: { content: verdict }, finish_reason: "stop" }] }),
+    { headers: { "content-type": "application/json" } });
+  const encoder = new TextEncoder();
+  let firstInputBytes;
+  for (const generatesReasoning of [true, false]) {
+    const payloads = [];
+    let firstStream, firstStarted, secondStarted;
+    const first = new Promise(resolve => { firstStarted = resolve; });
+    const second = new Promise(resolve => { secondStarted = resolve; });
+    const pushDelta = (controller, delta, finish_reason = null) => controller.enqueue(encoder.encode(
+      `data: ${JSON.stringify({ choices: [{ delta, finish_reason }] })}\n\n`));
+    const finishFirstReview = () => {
+      pushDelta(firstStream, { content: verdict }, "stop");
+      firstStream.enqueue(encoder.encode("data: [DONE]\n\n"));
+      firstStream.close();
+      firstStream = undefined;
+    };
+    globalThis.fetch = async (_url, init) => {
+      payloads.push(JSON.parse(init.body));
+      if (payloads.length === 1) {
+        return new Response(new ReadableStream({ start(controller) {
+          firstStream = controller;
+          pushDelta(controller, { role: "assistant", content: "" });
+          firstStarted();
+        } }), { headers: { "content-type": "text/event-stream" } });
+      }
+      secondStarted();
+      return voteResponse();
+    };
+    const pending = streamReviewer.decide({ ...request, separateProposal: true });
+    const deadline = new AbortController();
+    try {
+      await first;
+      await nextTurn();
+      assert.equal(payloads.length, 1, "headers and role-only deltas must not release the other reviewer");
+      if (generatesReasoning) pushDelta(firstStream, { reasoning_content: "private reasoning from the first reviewer" });
+      const peerWaitMs = generatesReasoning ? 1000 : 3000;
+      assert.equal(await Promise.race([second.then(() => true), delay(peerWaitMs, false, { signal: deadline.signal })]), true,
+        generatesReasoning ? "the first reasoning token releases its peer before the verdict" : "the wait limit releases a stalled first reviewer");
+      assert.equal(payloads.length, 2);
+      firstInputBytes = inputTokenBound({ messages: payloads[0].messages });
+      assert.deepEqual(payloads[0].messages.slice(0, -1), payloads[1].messages.slice(0, -1));
+      assert.notDeepEqual(payloads[0].messages.at(-1), payloads[1].messages.at(-1));
+      assert.doesNotMatch(JSON.stringify(payloads[1]), /private reasoning from the first reviewer/);
+    } finally {
+      deadline.abort();
+      if (firstStream) {
+        finishFirstReview();
+      }
+    }
+    const decision = await pending;
+    assert.equal(decision.approved, true);
+    assert.deepEqual(decision.votes.map(vote => vote.reviewer), [1, 2]);
+  }
+  console.log("PASS DeepSeek Standard approval overlaps independent reviews after first content or timeout");
+
+  let dispatches = 0;
+  globalThis.fetch = async () => ++dispatches === 1 ? new Response("invalid request", { status: 400 }) : voteResponse();
+  const failed = await streamReviewer.decide({ ...request, separateProposal: true });
+  assert.equal(dispatches, 2, "a first reviewer failure still lets the second reviewer answer");
+  assert.equal(failed.approved, false, "a successful second vote cannot cover a failed first vote");
+  assert.equal(failed.votes[0].failed, true);
+  assert.notEqual(failed.votes[1].failed, true);
+
+  for (const finishReason of ["length", "content_filter"]) {
+    dispatches = 0;
+    globalThis.fetch = async () => ++dispatches === 1
+      ? new Response(JSON.stringify({ choices: [{ message: { content: verdict }, finish_reason: finishReason }] }),
+        { headers: { "content-type": "application/json" } })
+      : voteResponse();
+    const incomplete = await streamReviewer.decide({ ...request, separateProposal: true });
+    assert.equal(dispatches, 2);
+    assert.equal(incomplete.approved, false, "valid-looking JSON from an incomplete response cannot approve a call");
+    assert.equal(incomplete.votes[0].failed, true);
+  }
+
+  for (const cancellation of [true, false]) {
+    dispatches = 0;
+    let stream, notifyStart;
+    const started = new Promise(resolve => { notifyStart = resolve; });
+    globalThis.fetch = async (_url, { signal }) => {
+      assert.equal(++dispatches, 1, "only the first reviewer may dispatch");
+      return new Response(new ReadableStream({ start(controller) {
+        stream = controller;
+        signal.addEventListener("abort", () => controller.error(signal.reason), { once: true });
+        notifyStart();
+      } }), { headers: { "content-type": "text/event-stream" } });
+    };
+    const budget = new TaskRuntime({ cwd: process.cwd(), request: request.prompt, executionMode: "standard",
+      budgetScope: "task", reviewReserve: 5000, outputLimit: 4096, limits: { tokens: firstInputBytes + 4096 + 6000 } });
+    const pending = budget.run(() => streamReviewer.decide({ ...request, separateProposal: true }));
+    try {
+      await started;
+      if (cancellation) budget.cancel("cancel approval fixture");
+      else {
+        await delay(2300);
+        assert.equal(budget.snapshot().budgetStop?.code, "token_budget");
+        stream.enqueue(encoder.encode(`data: ${JSON.stringify({ choices: [{ delta: { content: verdict }, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`));
+        stream.close();
+      }
+      const stopped = await pending;
+      assert.equal(stopped.approved, false);
+      assert.equal(stopped.votes.length, 2);
+      assert.equal(dispatches, 1);
+      assert.equal(stopped.votes[1].failed, true);
+    } finally {
+      budget.finish(cancellation ? "cancelled" : "partial");
+    }
+  }
+  console.log("PASS DeepSeek Standard approval preserves both verdicts on failure, truncation, cancellation and budget exhaustion");
   console.log("APPROVAL DOUBLE REVIEW TESTS PASSED");
 } finally {
   LLMClient.prototype.complete = originalComplete;
+  globalThis.fetch = originalFetch;
 }

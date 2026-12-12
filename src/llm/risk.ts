@@ -16,6 +16,7 @@ import os from "node:os";
 import fs from "node:fs";
 import path from "node:path";
 import { currentTask } from "./runtime.js";
+import { commandWorkingDirectory } from "./workspace.js";
 
 export type RiskLevel = "high" | "extreme";
 
@@ -109,6 +110,7 @@ const HIGH_RISK_HEADS = new Map<string, string>([
   ["conda", "changes the Python environment (conda)"],
   ["gem", "installs Ruby packages (gem)"],
   ["npm", "changes Node packages (npm)"],
+  ["npx", "may fetch and execute a Node package (npx)"],
   ["pnpm", "changes Node packages (pnpm)"],
   ["yarn", "changes Node packages (yarn)"],
   ["cargo", "changes Rust packages (cargo)"],
@@ -160,7 +162,7 @@ const SAFE_SUBCOMMANDS = new Map<string, RegExp>([
 ]);
 
 /** Interpreters that only become dangerous with an inline program. */
-const INTERPRETERS = new Set(["node", "python", "python3", "perl", "ruby", "php", "bash", "sh", "zsh", "pwsh", "powershell"]);
+const INTERPRETERS = new Set(["node", "bun", "python", "python3", "perl", "ruby", "php", "bash", "sh", "zsh", "pwsh", "powershell"]);
 
 /** File names that carry credentials: touching them is never routine. */
 const SENSITIVE_PATHS = [/(^|[\\/])\.env(\.|$)/i, /(^|[\\/])id_(rsa|dsa|ecdsa|ed25519)(\.|$)/i, /(^|[\\/])\.ssh([\\/]|$)/i, /(^|[\\/])\.git[\\/](config|hooks)([\\/]|$)/i, /(^|[\\/])\.aws[\\/]credentials$/i];
@@ -254,7 +256,7 @@ function sensitiveMatch(token: string): boolean {
 }
 
 /** Score a shell command. */
-export function assessCommand(command: string, cwd: string): { level: RiskLevel; reasons: string[] } {
+export function assessCommand(command: string, cwd: string, executionDir = cwd): { level: RiskLevel; reasons: string[] } {
   const reasons: string[] = [];
   let level: RiskLevel = "high";
   const plain = stripQuoted(command);
@@ -279,7 +281,7 @@ export function assessCommand(command: string, cwd: string): { level: RiskLevel;
       const sub = (argv[1] ?? "").toLowerCase();
       if (!safe || !safe.test(sub)) reasons.push(risky);
     }
-    if (INTERPRETERS.has(head) && argv.slice(1).some((a) => /^-[a-z]*[ce]$|^-c$|^-e$|^-Command$/i.test(a))) {
+    if (INTERPRETERS.has(head) && argv.slice(1).some((a) => /^-[a-z]*[ce]$|^-Command$|^--eval(?:=|$)/i.test(a))) {
       reasons.push(`runs an inline program (${head} -c/-e)`);
     }
     if (head === "powershell" || head === "pwsh") {
@@ -329,13 +331,19 @@ export function assessCommand(command: string, cwd: string): { level: RiskLevel;
     reasons.push("can discard uncommitted changes (git reset/checkout/restore)");
   }
   if (/\bgit\s+(rebase|filter-branch)\b/i.test(lower)) reasons.push("rewrites history (git rebase/filter-branch)");
-  if (/(^|[^<])>{1,2}\s*\S/.test(plain)) reasons.push("redirects output into a file (>)");
+  // Stream merges and the literal POSIX null sink do not write project data.
+  // Leave dynamic, escaped, and compound targets to the regular risk checks.
+  const outputTargets = process.platform === "win32" ? plain
+    : plain.replace(/(^|[ \t;|&])[12]>[ \t]*\/dev\/null(?=$|[\s;|&])/g, (match, separator: string, offset: number) =>
+      separator === "&" && plain[offset - 1] === ">" ? match : separator);
+  const fileRedirects = outputTargets.replace(/(^|[\s;|&])[12]>&[12](?=$|[\s;|&])/g, "$1");
+  if (/(^|[^<])>{1,2}\s*\S/.test(fileRedirects)) reasons.push("redirects output into a file (>)");
   if (/\bnpm\s+(publish|unpublish)\b/i.test(lower)) reasons.push("publishes a package to the registry");
 
   // Anything pointing outside the working directory.
-  for (const token of plain.split(/\s+/)) {
+  for (const token of outputTargets.split(/\s+/)) {
     if (!looksLikePath(token)) continue;
-    if (outsideCwd(token.replace(/^[-@=+]+/, ""), cwd)) {
+    if (outsideCwd(resolvePath(token.replace(/^[-@=+]+/, ""), executionDir), cwd)) {
       const reason = `touches a path outside the working directory: ${token}`;
       if (!reasons.includes(reason)) reasons.push(reason);
     }
@@ -387,7 +395,10 @@ export function assessToolCall(
   if (name === "run_command") {
     const command = typeof args.command === "string" ? args.command : "";
     if (!command.trim()) return null;
-    const { level, reasons } = assessCommand(command, workingDir);
+    const executionDir = commandWorkingDirectory(args.cwd, workingDir);
+    const root = args.cwd === undefined ? workingDir : commandWorkingDirectory(".", workingDir);
+    const { level, reasons } = assessCommand(command, root, executionDir);
+    if (args.cwd !== undefined && sensitiveMatch(executionDir)) reasons.push("runs in a directory with credentials or repository internals");
     if (reasons.length === 0) return null;
     return { level, tool: name, summary, reasons };
   }

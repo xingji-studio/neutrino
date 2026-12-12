@@ -8,6 +8,7 @@ import {fileHash} from '../dist/llm/editing.js';
 import {TaskRuntime} from '../dist/llm/runtime.js';
 import {StandardTask} from '../dist/llm/standard.js';
 import {executeTool} from '../dist/llm/tools.js';
+import {standardReviewPayload} from './standard-fixture.mjs';
 
 const inputPath=process.argv[2],outputPath=process.argv[3];
 if(!inputPath||!outputPath)throw new Error('Usage: node scripts/replay-standard-metadata.mjs <metadata-input.json> <result.json>');
@@ -40,7 +41,7 @@ try{
         const before=fixtureReviews;
         const outcome=await task.finish(args,{capacity:1_000_000,createClient:()=>({outcome:{status:'completed'},async complete(system,body){
           fixtureReviews++;assert.match(system,/FULL ORIGINAL REQUEST/);
-          const data=JSON.parse(body);assert.equal(data.original_request,input.original_request);
+          const data=standardReviewPayload(body);assert.equal(data.original_request,input.original_request);
           // Deliberately refuse a semantic pass: placeholders cannot establish
           // behavior, dependency completeness, or the official acceptance score.
           return JSON.stringify({accepted:false,unresolved:['Recorded metadata and synthetic file versions do not prove actual semantic coverage'],reason:'Independent review is reachable; real artifact/variant verification is still required'});

@@ -14,6 +14,8 @@
 import { displayWidth, ellipsize } from "../width.js";
 import fs from "node:fs";
 import path from "node:path";
+import type { ModelInfo } from "../config.js";
+import { deepSeekEffort, type StreamOptions } from "./client.js";
 import { currentTask, type TaskRuntime } from "./runtime.js";
 import type { ToolDefinition } from "./tools.js";
 
@@ -36,6 +38,7 @@ export interface PlanStep {
   /** Standard-only planning hints. They never grant file permissions. */
   kind?: "inspect" | "implement" | "verify" | "deliver";
   targets?: string[];
+  workGroup?: string;
   independent?: boolean;
   mergedFrom?: string[];
 }
@@ -50,8 +53,8 @@ export interface PlanState {
 }
 
 /**
- * One step is not a plan, it is the answer: such a turn runs as a plain turn.
- * The ceiling keeps the card readable and the turn's cost proportionate.
+ * Unstructured one-step replies run as plain turns. The ceiling keeps the
+ * card readable and the turn's cost proportionate.
  */
 export const PLAN_MIN_STEPS = 2;
 export const PLAN_MAX_STEPS = 10;
@@ -121,31 +124,98 @@ export function needsStandardPlan(request: string): boolean {
 }
 
 /** The planner decomposes work; it does not pre-solve the implementation. */
-export const STANDARD_PLANNING_CONTRACT = "Return a compact executable outline, not the implementation or a proof of its algorithm. Use 2-3 work groups when possible. Include kind (inspect/implement/verify/deliver) and concrete targets (file paths) on each step. Keep changes to the same file or coupled deliverable in ONE implementation group, including essential inspection; do not split building, sanitizing and manifest changes into repeated rewrites. Keep final verification separate, batch related input variations in one reusable checker, and retain checks that must be independent. Set independent true only for an actually required separate check. Planning hints never authorize paths or tools. Preserve every original constraint and input variation as acceptance references; leave concrete coding and test construction to the executor. Do not regenerate a second plan after an output-limit fallback. Output the requested plan JSON only.";
+export const STANDARD_PLANNING_CONTRACT = [
+  "Return a compact executable outline, not the implementation or a proof of its algorithm. Include kind (inspect/implement/verify/deliver) and concrete targets on each step.",
+  "For a single code change, use one implementation step covering inspection, edits, regression tests, project checks and requested delivery in that order. Include branch creation from the specified base before editing and a requested commit after checks.",
+  "For a new public entry point, include its supporting changes in the same step so it delivers one working path and a focused check through it. Give any coupled implementation entries the same short work_group label.",
+  "Use separate steps for independent deliverables, unresolved prerequisites, requested findings or separate executions. Mark independent true only for actually required separate checks. Batch related input variations in a reusable checker and isolate configurable outputs. Preserve required fixed paths.",
+  "Preserve every constraint and input variation as acceptance references. Planning hints never authorize paths or tools. Leave coding and test construction to the executor. Output only the requested plan JSON.",
+].join(" ");
 
-/** Merge adjacent model-planned work on the same concrete files. Explicit user lists,
- * independent checks, dependency-bearing plans and unknown targets remain separate. */
+/** Give a budgeted planner room for its outline instead of spending it on reasoning. */
+export function standardPlanningOptions(model: ModelInfo, provider: string, runtime?: TaskRuntime):
+    Pick<StreamOptions, "jsonOutput" | "maxOutputTokens" | "minimizeReasoning"> {
+  if (runtime?.budgetOutputFloor === undefined) return { jsonOutput: true };
+  const limit = 8192;
+  return {
+    jsonOutput: true,
+    maxOutputTokens: Math.min(runtime.outputLimit ?? limit, limit),
+    ...(deepSeekEffort(model, provider, "low") ? { minimizeReasoning: true } : {}),
+  };
+}
+
+const BRANCH_SETUP_WITH_INSPECTION = /^(?:(?:create|check out|checkout|switch to)\b.*\bbranch\b.*\b(?:and|then)\s+(?:inspect|read|review)\b|(?:从[^。；]+)?(?:创建|切换到|检出)[^。；]*分支(?:，?并|后|再)(?:检查|查看|读取|阅读))/iu;
+const SEPARATE_INSPECTION = /\b(?:wait|pause|stop)\b.*\b(?:approval|confirmation|review)\b|\b(?:stop|pause) after (?:the )?inspection\b|\b(?:report|present|share)\b.*\bfindings\b.*\b(?:before|first)\b|等待(?:我)?(?:确认|批准)|等我(?:确认|批准)|(?:确认|批准)后再|先汇报|单独(?:检查|审查|汇报)/iu;
+
+const COMMIT_ACTION = /\bcommit\b|提交(?:代码|更改|改动|变更|到|并|$)/iu;
+
+/** Keep the operations for a requested commit in one executor turn. Each
+ * original action and its ordering survive, including the branch prerequisite. */
+function groupCommitWork(plan: PlanState, request: string): PlanState {
+  if (!COMMIT_ACTION.test(request) || /\b(?:separate|independent|multiple) commits?\b|分别提交|分次提交|分开提交/iu.test(request) ||
+      /\b(?:no|never|without|do not|don't)\b[^.\n]*\bcommit\b|(?:不要|禁止|不得)[^。\n]*提交/iu.test(request)) return plan;
+  const steps = plan.steps;
+  const end = steps.map(step => COMMIT_ACTION.test(step.title + " " + (step.detail ?? ""))).lastIndexOf(true);
+  if (end < 1) return plan;
+  const work = steps.slice(0, end + 1);
+  const implementation = work.find(step => step.kind === "implement");
+  if (!implementation || work.some(step => step.independent || step.status !== "pending" || !step.kind) ||
+      new Set(work.flatMap(step => step.workGroup ? [step.workGroup] : [])).size > 1) return plan;
+  const actions = work.flatMap(step => step.mergedFrom ?? [step.title + (step.detail ? ": " + step.detail : "")]);
+  const grouped: PlanStep = {
+    ...implementation,
+    mergedFrom: actions,
+    detail: "Complete the following actions together in order. Apply setup restrictions to setup only. " +
+      "Use paths and commands verified in the project. Follow the original request for the scope of delivery.\n" +
+      actions.map((action, index) => `${index + 1}. ${action}`).join("\n"),
+    targets: [...new Set(work.flatMap(step => step.targets ?? []))],
+    acceptanceCriteria: [...new Set(work.flatMap(step => step.acceptanceCriteria ?? []))],
+  };
+  return { ...plan, steps: [grouped, ...steps.slice(end + 1)] };
+}
+
+/** Merge model-planned work on shared targets or in an explicit work group. An opening
+ * branch-and-inspect step can also lead the implementation as its ordered first action. */
 export function coalesceStandardPlan(plan: PlanState | null, request: string, cwd = "."): PlanState | null {
   if (!plan || /^\s*(?:[-*•]\s+|\d+[.)、]\s*)/m.test(request) || plan.steps.some(s => s.id || s.dependsOn?.length)) return plan;
   const concrete = (step: PlanStep) => new Set((step.targets ?? []).filter(t => !/[?*{}]/.test(t)).map(t => path.resolve(cwd, t)));
+  const userWantsSeparateInspection = SEPARATE_INSPECTION.test(request.replace(/\s+/g, " "));
   const steps: PlanStep[] = [];
   for (const original of plan.steps) {
     const step = { ...original, ...(original.targets ? { targets: [...original.targets] } : {}) };
     const prior = steps.at(-1);
-    const implementation = prior && !prior.independent && !step.independent &&
+    let implementation = false;
+    if (prior && !prior.independent && !step.independent &&
       ["inspect", "implement"].includes(prior.kind ?? "") && ["inspect", "implement"].includes(step.kind ?? "") &&
-      (prior.kind === "implement" || step.kind === "implement") && [...concrete(prior)].some(file => concrete(step).has(file));
+        (prior.kind === "implement" || step.kind === "implement") &&
+        (!prior.workGroup || !step.workGroup || prior.workGroup === step.workGroup)) {
+      const previousTargets = concrete(prior);
+      const currentTargets = concrete(step);
+      const sameGroup = prior.kind === "implement" && step.kind === "implement" &&
+        prior.status === "pending" && step.status === "pending" && Boolean(prior.workGroup && prior.workGroup === step.workGroup);
+      implementation = (sameGroup && previousTargets.size > 0 && currentTargets.size > 0) ||
+        [...previousTargets].some(file => currentTargets.has(file));
+    }
+    const preparation = steps.length === 1 && prior && (prior.kind === "deliver" || prior.kind === "inspect") &&
+      step.kind === "implement" && prior.status === "pending" && step.status === "pending" &&
+      !prior.independent && !step.independent && (!prior.workGroup || prior.workGroup === step.workGroup) &&
+      concrete(step).size > 0 && BRANCH_SETUP_WITH_INSPECTION.test(prior.title) &&
+      !userWantsSeparateInspection && !SEPARATE_INSPECTION.test(`${prior.title} ${prior.detail ?? ""}`);
+    if (preparation) implementation = true;
     const delivery = prior?.kind === "verify" && step.kind === "deliver" && !prior.independent && !step.independent;
     if (!prior || (!implementation && !delivery)) { steps.push(step); continue; }
-    const parts = prior.mergedFrom ?? [`${prior.title}${prior.detail ? ": " + prior.detail : ""}`];
+    const parts = prior.mergedFrom ?? [`${prior.title}${prior.detail ? ": " + prior.detail : ""}` +
+      (preparation ? " Verify the current branch before editing." : "")];
     prior.mergedFrom = [...parts, `${step.title}${step.detail ? ": " + step.detail : ""}`];
     prior.detail = prior.mergedFrom.map((text, i) => `${i + 1}. ${text}`).join("\n");
-    if (implementation && prior.kind === "inspect") prior.title = step.title;
+    if (preparation || (implementation && prior.kind === "inspect")) prior.title = step.title;
     prior.kind = implementation ? "implement" : "verify";
+    if (implementation && !prior.workGroup && step.workGroup) prior.workGroup = step.workGroup;
     prior.targets = [...new Set([...(prior.targets ?? []), ...(step.targets ?? [])])];
-    prior.acceptanceCriteria = [...(prior.acceptanceCriteria ?? []), ...(step.acceptanceCriteria ?? [])];
+    prior.acceptanceCriteria = [...new Set([...(prior.acceptanceCriteria ?? []), ...(step.acceptanceCriteria ?? [])])];
   }
-  return { ...plan, steps };
+  const result = { ...plan, steps };
+  return userWantsSeparateInspection || PLAN_REQUEST.test(request) ? result : groupCommitWork(result, request);
 }
 
 // ------------------------------------------------------------------ parsing
@@ -168,12 +238,14 @@ function normalizeStep(value: unknown): PlanStep | null {
   if (!title) return null;
   const detail = cleanText(o.detail ?? o.description ?? o.how ?? o.acceptance, PLAN_MAX_DETAIL);
   const id = cleanText(o.id, 80);
+  const workGroup = cleanText(o.workGroup ?? o.work_group, 81);
   const strings = (value: unknown) => Array.isArray(value) ? value.filter((v): v is string => typeof v === "string").slice(0, 10).map(v => cleanText(v, PLAN_MAX_DETAIL)) : undefined;
   const dependsOn = strings(o.dependsOn ?? o.depends_on);
-  const acceptanceCriteria = strings(o.acceptanceCriteria ?? o.acceptance_criteria);
+  const acceptanceCriteria = strings(o.acceptanceCriteria ?? o.acceptance_criteria)?.filter(Boolean);
   const kind = ["inspect", "implement", "verify", "deliver"].includes(String(o.kind)) ? o.kind as PlanStep["kind"] : undefined;
   const targets = strings(o.targets)?.filter(target => target && !/[?*{}]/.test(target));
   return { title, status: "pending", ...(kind ? { kind } : {}), ...(targets?.length ? { targets } : {}),
+    ...(workGroup && workGroup.length <= 80 ? { workGroup } : {}),
     ...(o.independent === true ? { independent: true } : {}), ...(detail ? { detail } : {}), ...(id ? { id } : {}),
     ...(dependsOn ? { dependsOn } : {}), ...(acceptanceCriteria ? { acceptanceCriteria } : {}) };
 }
@@ -271,6 +343,13 @@ export function parsePlan(text: string, minSteps = PLAN_MIN_STEPS): PlanState | 
   return planFromList(raw, minSteps);
 }
 
+/** A typed single work group retains its target and verification details. */
+export function resolveStandardPlan(answer: string, request: string, cwd: string): PlanState | null {
+  const parsed = parsePlan(answer) ?? parsePlan(answer, 1);
+  return parsed && (parsed.steps.length > 1 || parsed.steps[0].kind)
+    ? coalesceStandardPlan(parsed, request, cwd) : null;
+}
+
 // ---------------------------------------------------------------- prompting
 
 export interface PlannerInput {
@@ -322,13 +401,15 @@ export function planMessage(plan: PlanState): string {
 }
 
 /**
- * The system text for one step. It repeats the whole plan so the worker knows
- * where the step sits, and states the two rules the split exists for: do only
- * this step, and stop when it is verified.
+ * The executor's directive for the current step. Older templates can still
+ * interpolate the complete plan.
  */
 export function renderStepDirective(template: string, plan: PlanState, index: number): string {
   const step = plan.steps[index];
-  const detail = step?.detail ? `Detail for this step: ${step.detail}` : "";
+  const detail = [step?.detail ? `Detail for this step: ${step.detail}` : "",
+    step?.targets?.length ? `Planner target paths (hints only)\n${JSON.stringify(step.targets)}` : "",
+    step?.acceptanceCriteria?.length ? `Acceptance criteria for this step:\n${step.acceptanceCriteria.map(item => `- ${item}`).join("\n")}` : ""]
+    .filter(Boolean).join("\n");
   return template
     .replace(/\{\{index\}\}/g, String(index + 1))
     .replace(/\{\{total\}\}/g, String(plan.steps.length))

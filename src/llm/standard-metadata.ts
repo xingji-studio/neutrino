@@ -26,11 +26,18 @@ export function normalizeStandardChecks(raw: unknown[], ledger: readonly ToolEvi
   for (const [requirement_id, check] of byRequirement) {
     const original = check.evidence_ids as unknown[], unique = [...new Set(original)];
     repairs += original.length - unique.length;
-    // Failed setup calls never prove behavior. Remove them only when actual successful proof was also supplied.
+    // Keep retrieval and setup records in the audit. They do not add proof to a qualifying submission.
     const hasProof = unique.some(id => typeof id === "string" && evidence.get(id)?.entry.status === "completed" &&
       !["create_check_workspace", "read_task_evidence", "finish_standard_task"].includes(evidence.get(id)!.entry.name));
     check.evidence_ids = unique.filter(id => {
-      const failed = typeof id === "string" ? evidence.get(id) : undefined;
+      const reference = typeof id === "string" ? evidence.get(id) : undefined;
+      if (hasProof && reference?.entry.name === "read_task_evidence" && reference.entry.status === "completed") {
+        excluded.push({ requirement_id, evidence_id: reference.entry.id,
+          reason: "This record retrieves earlier evidence. The supplied original operation is assessed separately." });
+        repairs++;
+        return false;
+      }
+      const failed = reference;
       if (!failed || failed.entry.status !== "failed" || !hasProof) return true;
       const replacement = failed.entry.name !== "create_check_workspace" ? ledger.slice(failed.index + 1).find(e =>
         e.status === "completed" && signature(e) === signature(failed.entry)) : undefined;

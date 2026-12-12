@@ -251,7 +251,7 @@ function delegateCall(task, extra = {}) {
 }
 
 try {
-  saveConfig({ plan_first: false });
+  saveConfig({ plan_first: false, approval_mode: "request" });
 
   // 3a. The child's work stays out of the parent's context; only the report returns.
   {

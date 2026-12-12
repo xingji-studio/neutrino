@@ -140,9 +140,15 @@ try {
   release(false); await pending;
   // A headless API can run without binding a Web listener.
   const apiHome = path.join(home, "standalone");
-  const child = spawn(process.execPath, ["dist/bin.js", "api", "--port", "0"], {
-    cwd: process.cwd(), env: { ...process.env, NEUTRINO_HOME: apiHome }, stdio: ["ignore", "pipe", "pipe"],
+  // Send the graceful shutdown event inside the CLI process. Windows kill()
+  // terminates a child before its JavaScript signal handlers can run.
+  const bootstrap = `process.argv.splice(1, 0, "dist/bin.js");
+    await import("./dist/bin.js");
+    process.once("message", message => { if (message === "shutdown") process.emit("SIGTERM"); });`;
+  const child = spawn(process.execPath, ["--input-type=module", "--eval", bootstrap, "api", "--port", "0"], {
+    cwd: process.cwd(), env: { ...process.env, NEUTRINO_HOME: apiHome }, stdio: ["ignore", "pipe", "pipe", "ipc"],
   });
+  const exited = new Promise(resolve => child.once("exit", resolve));
   let stderr = ""; child.stderr.on("data", chunk => { stderr += chunk; });
   try {
     const info = await waitFor(() => {
@@ -153,8 +159,9 @@ try {
     assert.equal(health.status, 200);
     assert.equal((await fetch(info.url.replace("/api/v1", "/"))).status, 401);
   } finally {
-    child.kill("SIGTERM");
-    await new Promise(resolve => child.once("exit", resolve));
+    if (child.connected) child.send("shutdown");
+    const forceStop = setTimeout(() => child.kill("SIGKILL"), 3000);
+    try { await exited; } finally { clearTimeout(forceStop); }
   }
   assert.equal(fs.existsSync(path.join(apiHome, "api.json")), false);
   console.log("LOCAL API TESTS PASSED");

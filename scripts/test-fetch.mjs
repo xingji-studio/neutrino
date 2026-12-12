@@ -425,13 +425,22 @@ const tick = () => new Promise((r) => setImmediate(r));
   let notices = 0;
   for await (const chunk of client.streamTurn([{ role: "user", content: "hi" }], [], {
     onRetry: () => notices++,
-    cancelled: () => true, // the user paused / sent a newer message
+    cancelled: () => notices > 0, // the user pauses after the retry is scheduled
   })) {
     text += chunk;
   }
   assert(calls === 1, `a cancelled retry stops immediately, calls=${calls}`);
   assert(notices === 1, `the caller is told once, got ${notices}`);
   assert(text === "", `a cancelled retry says nothing, got ${JSON.stringify(text)}`);
+
+  const alreadyCancelled = makeClient();
+  for await (const chunk of alreadyCancelled.streamTurn([{ role: "user", content: "hi" }], [], {
+    onRetry: () => notices++, cancelled: () => true,
+  })) {
+    assert(false, `an already cancelled request says nothing, got ${JSON.stringify(chunk)}`);
+  }
+  assert(calls === 1 && notices === 1, "a request cancelled before it starts never dispatches or schedules a retry");
+  assert(alreadyCancelled.outcome?.status === "cancelled", "the request reports cancellation");
 }
 
 // ---------------------------------------------------------------------------

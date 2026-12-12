@@ -3,6 +3,7 @@ import type { ToolDefinition } from "./tools.js";
 import { DiagnosticRequest, diagnosticHash, type DiagnosticRequestContext } from "./diagnostics.js";
 import { currentTask, TaskControlError, type AgentError } from "./runtime.js";
 import { inputTokenBound, DEFAULT_OUTPUT_TOKENS } from "./context.js";
+import { anthropicInputTokens, isOfficialEndpoint, markPromptDispatched, openAIPromptCacheKey, updateAnthropicInputUsage, type AnthropicInputUsage, type PromptCacheMessage } from "./prompt-cache.js";
 import {
   HttpStatusError,
   describeError,
@@ -49,15 +50,18 @@ export function deepSeekEffort(model: ModelInfo, provider: string, intensity: st
   return level === "max" || level === "ultra" ? "max" : level === "low" ? "low" : "high";
 }
 
-interface ApiMessage {
-  role: string;
-  content?: string;
+interface ApiMessage extends PromptCacheMessage {
   reasoning_content?: string;
   tool_calls?: unknown[];
   tool_call_id?: string;
   name?: string;
   /** Original Anthropic blocks, including signed thinking between tool calls. */
   anthropic_content?: unknown[];
+}
+
+export interface CompletionMessage {
+  role: "user" | "assistant";
+  content: string;
 }
 
 /** Give up if the server has not started to respond within this window. */
@@ -127,10 +131,12 @@ export interface StreamOptions {
   /** Internal opt-in timing metadata; never included in a provider payload. */
   diagnostic?: DiagnosticRequestContext;
   diagnosticObserver?: DiagnosticRequest;
+  /** Called once when Chat Completions yields its first reasoning, text or tool call. */
+  onFirstContent?: () => void;
   maxOutputTokens?: number;
   /** Request JSON on known compatible endpoints; other providers retain prompt-based JSON. */
   jsonOutput?: boolean;
-  /** Lightweight auxiliary completions: disable thinking, or use the lowest supported effort. */
+  /** Lightweight auxiliary completions: disable thinking, or use the supplied effort when needed. */
   minimizeReasoning?: boolean;
   /** Reserved final request after normal request capacity has been spent. */
   final?: boolean;
@@ -262,6 +268,7 @@ export class LLMClient {
    */
   reasoningContent = "";
   anthropicContent: unknown[] = [];
+  private anthropicUsageComplete = false;
 
   constructor(model: ModelInfo, provider: string, intensity: string, options: { professional?: boolean } = {}) {
     this.model = model;
@@ -298,15 +305,15 @@ export class LLMClient {
   }
 
   /**
-   * One-shot completion with its own system prompt. The approval reviewers use
-   * this so they never share context with the conversation they are judging.
+   * Completion with its own system prompt and, when needed, its own follow-ups.
+   * Reviewer transcripts are separate from the conversation they are judging.
    */
-  async complete(system: string, user: string, options: StreamOptions = {}): Promise<string> {
+  async complete(system: string, user: string | readonly CompletionMessage[], options: StreamOptions = {}): Promise<string> {
     let out = "";
     for await (const chunk of this.streamTurn(
       [
         { role: "system", content: system },
-        { role: "user", content: user },
+        ...(typeof user === "string" ? [{ role: "user", content: user }] : user),
       ],
       undefined,
       options,
@@ -329,11 +336,15 @@ export class LLMClient {
     this.anthropicContent = [];
     const controller = new AbortController();
     const runtime = currentTask()?.runtime;
+    const maxOutputTokens = runtime?.outputLimit === undefined
+      ? options.maxOutputTokens ?? (runtime ? DEFAULT_OUTPUT_TOKENS : undefined)
+      : Math.min(options.maxOutputTokens ?? runtime.outputLimit, runtime.outputLimit);
     const diagnostic = runtime?.diagnostics ? new DiagnosticRequest(runtime.diagnostics, { role: currentTask()?.depth ? "worker" : "main", ...options.diagnostic }, currentTask()) : undefined;
     if (diagnostic) runtime!.diagnostics!.emit("model_configuration", { request_id: diagnostic.requestId,
       model_config_hash: diagnosticHash({ model: this.model.name, provider: this.provider, intensity: this.intensity, professional: this.professional, temperature: this.temperature, top_p: this.top_p,
-        ...(deepSeekEffort(this.model, this.provider, this.intensity) ? { api_reasoning_effort: deepSeekEffort(this.model, this.provider, this.intensity) } : {}) }),
-      output_budget: options.maxOutputTokens ?? (runtime ? DEFAULT_OUTPUT_TOKENS : null) }, currentTask());
+        ...(options.minimizeReasoning ? { minimize_reasoning: true } : deepSeekEffort(this.model, this.provider, this.intensity) ?
+          { api_reasoning_effort: deepSeekEffort(this.model, this.provider, this.intensity) } : {}) }),
+      output_budget: maxOutputTokens ?? null }, currentTask());
     const taskSignal = currentTask()?.signal;
     const release = runtime?.activity();
     const rootAbort = () => controller.abort(taskSignal?.reason);
@@ -346,14 +357,23 @@ export class LLMClient {
     const timer = options.cancelled ? setInterval(() => {
       if (options.cancelled?.()) controller.abort();
     }, 100) : null;
-    const requestOptions = { ...options, ...(diagnostic ? { diagnosticObserver: diagnostic } : {}), maxOutputTokens: options.maxOutputTokens ?? (runtime ? DEFAULT_OUTPUT_TOKENS : undefined), signal: controller.signal, cancelled };
+    let firstContent = options.onFirstContent;
+    const requestOptions = { ...options, ...(diagnostic ? { diagnosticObserver: diagnostic } : {}), maxOutputTokens,
+      signal: controller.signal, cancelled, onFirstContent: firstContent ? () => {
+        const notify = firstContent;
+        firstContent = undefined;
+        try { notify?.(); } catch { /* An observer cannot interrupt a model request. */ }
+      } : undefined };
     try {
-      if (controller.signal.aborted) return;
+      if (cancelled()) return;
       if (tools && runtime?.plugins) {
         tools = runtime.availableTools(tools);
         const suffix = await runtime.plugins.requestSuffix({ provider:this.provider,model:this.model.name,role:currentTask()?.role ?? "main",toolCount:tools.length });
         if (suffix) {
-          messages = messages.map((message,index) => index === 0 && message.role === "system" ? { ...message,content:(message.content ?? "") + suffix } : message);
+          messages = messages.map((message,index) => index === 0 && message.role === "system" ? {
+            ...message, content:(message.content ?? "") + suffix,
+            cachePrefixLength: message.cachePrefixLength ?? message.content?.length,
+          } : message);
           runtime.note("plugin_request_suffix",{ suffix });
         }
       }
@@ -363,14 +383,27 @@ export class LLMClient {
       }
       yield* this.streamOpenAI(messages, tools, requestOptions);
     } catch (e) {
-      runtime?.note("model_failed", { provider: this.provider, model: this.model.name, message: describeError(e), cancelled: cancelled() });
+      const paymentRequired = e instanceof HttpStatusError && e.status === 402;
+      const message = paymentRequired ? "The model provider returned HTTP 402. Check the account balance before retrying." : describeError(e);
+      runtime?.note("model_failed", { provider: this.provider, model: this.model.name, message, cancelled: cancelled() });
       this.outcome = { status: cancelled() ? "cancelled" : "failed", error: {
-        code: e instanceof TaskControlError ? e.code : "model_error", message: describeError(e),
+        code: e instanceof TaskControlError ? e.code : paymentRequired ? "provider_balance" : "model_error", message,
       } };
-      if (!cancelled()) yield `\n[Error: ${describeError(e)}]`;
+      if (!cancelled()) yield `\n[Error: ${message}]`;
     } finally {
-      if (!this.outcome && ["length", "max_tokens"].includes(this.finishReason ?? "")) {
-        this.outcome = { status: "failed", error: { code: "output_limit", message: "Model output reached its limit before completion; no tool calls from this response were executed" } };
+      if (!this.outcome && (this.finishReason === "refusal" || this.finishReason === "content_filter")) {
+        this.toolCalls = [];
+        this.reasoningContent = "";
+        this.anthropicContent = [];
+        this.outcome = cancelled() ? { status: "cancelled" } : {
+          status: "failed", error: { code: "model_refusal", message: this.finishReason === "content_filter"
+            ? "The provider filtered the response before completion"
+            : "The model declined this request before completing the response" },
+        };
+      } else if (!this.outcome && ["length", "max_tokens", "model_context_window_exceeded"].includes(this.finishReason ?? "")) {
+        this.toolCalls = [];
+        const limit = this.finishReason === "model_context_window_exceeded" ? "Model reached its context window limit" : "Model output reached its limit";
+        this.outcome = { status: "failed", error: { code: "output_limit", message: `${limit} before completion; no tool calls from this response were executed` } };
       }
       this.outcome ??= { status: cancelled() ? "cancelled" : "completed" };
       diagnostic?.end(this.outcome.status);
@@ -407,19 +440,21 @@ export class LLMClient {
       this.reasoningContent = "";
       let produced = false;
       const inputTokens = inputTokenBound({ messages, tools });
-      let reservation: ReturnType<NonNullable<ReturnType<typeof currentTask>>["runtime"]["request"]> | undefined;
       try {
-        reservation = currentTask()?.runtime.request(inputTokens, options.maxOutputTokens ?? 4096, options.final);
-        for await (const token of this.openAIAttempt(messages, tools, options)) {
-          produced = true;
-          yield token;
+        const reservation = currentTask()?.runtime.request(inputTokens, options.maxOutputTokens ?? 4096, options.final, options.diagnostic?.role);
+        const attemptOptions = reservation ? { ...options, maxOutputTokens: reservation.outputTokens } : options;
+        try {
+          for await (const token of this.openAIAttempt(messages, tools, attemptOptions)) {
+            produced = true;
+            yield token;
+          }
+          return;
+        } finally {
+          reservation?.settle((this.usage as UsageInfo | null)?.total ?? inputTokens + reservation.outputTokens);
         }
-        return;
       } catch (e) {
         if (produced || attempt >= policy.attempts || !isRetriableFailure(e)) throw e;
         if (!(await pauseForRetry(attempt, policy, e, options))) return;
-      } finally {
-        reservation?.settle((this.usage as UsageInfo | null)?.total ?? inputTokens + (options.maxOutputTokens ?? DEFAULT_OUTPUT_TOKENS));
       }
     }
   }
@@ -434,6 +469,8 @@ export class LLMClient {
    * thinking mode must not receive the field at all.
    */
   private wireMessages(messages: ApiMessage[]): ApiMessage[] {
+    // Cache hints are transport metadata, never part of the model's transcript.
+    messages = messages.map(({ cachePrefixLength: _cachePrefixLength, ...message }) => message);
     if (!modelUsesReasoning(this.provider, this.model)) {
       return messages.map((message) => {
         if (message.role !== "assistant" || message.reasoning_content === undefined) return message;
@@ -470,12 +507,14 @@ export class LLMClient {
       ...(this.model.supports_streaming !== false ? { stream_options: { include_usage: true } } : {}),
     };
     if (tools && tools.length) payload.tools = tools;
-    if (options.jsonOutput && !tools?.length) {
-      try {
-        if (new URL(this.model.url).hostname === "api.deepseek.com") payload.response_format = { type: "json_object" };
-      } catch { /* Custom/unknown endpoints keep their existing protocol. */ }
+    const cacheKey = openAIPromptCacheKey(this.model, messages, tools);
+    if (cacheKey) payload.prompt_cache_key = cacheKey;
+    if (options.jsonOutput && !tools?.length &&
+        (this.model.supports_json_output ?? isOfficialEndpoint(this.model, "api.deepseek.com"))) {
+      payload.response_format = { type: "json_object" };
     }
 
+    markPromptDispatched(messages);
     const resp = await postStream(url, {
       method: "POST",
       headers,
@@ -500,6 +539,7 @@ export class LLMClient {
       this.finishReason = body.choices?.[0]?.finish_reason ?? null;
       if (!message) throw new Error("endpoint did not return a valid model completion");
       this.reasoningContent = message.reasoning_content ?? message.reasoning ?? "";
+      if (this.reasoningContent || message.content || message.tool_calls?.length) options.onFirstContent?.();
       if (this.reasoningContent) options.diagnosticObserver?.content("reasoning");
       if (message.content) options.diagnosticObserver?.content("text");
       if (message.tool_calls?.length) options.diagnosticObserver?.content("tool");
@@ -562,6 +602,8 @@ export class LLMClient {
           const choice = (chunk as { choices?: Array<{ delta?: Record<string, unknown>; finish_reason?: string }> }).choices?.[0];
           if (choice?.finish_reason) this.finishReason = choice.finish_reason;
           const delta = choice?.delta ?? {};
+          if (delta.content || delta.reasoning_content || delta.reasoning ||
+              (Array.isArray(delta.tool_calls) && delta.tool_calls.length)) options.onFirstContent?.();
           if (delta.content || delta.reasoning_content || delta.reasoning || delta.tool_calls || choice?.finish_reason) markStreamProgress(reader);
           // DeepSeek calls it reasoning_content; other compatible endpoints use
           // the shorter `reasoning`. Neither is part of the visible reply.
@@ -611,23 +653,29 @@ export class LLMClient {
     for (let attempt = 1; ; attempt++) {
       this.toolCalls = [];
       this.usage = null;
+      this.anthropicUsageComplete = false;
       this.finishReason = null;
       this.anthropicContent = [];
       let produced = false;
       const inputTokens = inputTokenBound({ messages, tools });
-      let reservation: ReturnType<NonNullable<ReturnType<typeof currentTask>>["runtime"]["request"]> | undefined;
       try {
-        reservation = currentTask()?.runtime.request(inputTokens, options.maxOutputTokens ?? 4096, options.final);
-        for await (const token of this.anthropicAttempt(messages, tools, options)) {
-          produced = true;
-          yield token;
+        const reservation = currentTask()?.runtime.request(inputTokens, options.maxOutputTokens ?? 4096, options.final, options.diagnostic?.role);
+        const attemptOptions = reservation ? { ...options, maxOutputTokens: reservation.outputTokens } : options;
+        try {
+          for await (const token of this.anthropicAttempt(messages, tools, attemptOptions)) {
+            produced = true;
+            yield token;
+          }
+          return;
+        } finally {
+          // Starting usage can omit the output already generated when the
+          // stream is cut off. Keep the conservative reservation in that case.
+          const finalUsage = this.anthropicUsageComplete ? this.usage as UsageInfo | null : null;
+          reservation?.settle(finalUsage?.total ?? inputTokens + reservation.outputTokens);
         }
-        return;
       } catch (e) {
         if (produced || attempt >= policy.attempts || !isRetriableFailure(e)) throw e;
         if (!(await pauseForRetry(attempt, policy, e, options))) return;
-      } finally {
-        reservation?.settle((this.usage as UsageInfo | null)?.total ?? inputTokens + (options.maxOutputTokens ?? DEFAULT_OUTPUT_TOKENS));
       }
     }
   }
@@ -641,11 +689,23 @@ export class LLMClient {
       "anthropic-version": "2023-06-01",
     };
 
-    const systemMessages: string[] = [];
+    const cacheEnabled = isOfficialEndpoint(this.model, "api.anthropic.com");
+    const systemMessages: Array<{ type: "text"; text: string; cache_control?: { type: "ephemeral" } }> = [];
+    let systemBoundary = -1;
     const chatMessages: Array<{ role: "user" | "assistant"; content: unknown[] }> = [];
     for (const m of messages) {
       if (m.role === "system") {
-        if (m.content) systemMessages.push(m.content);
+        if (m.content) {
+          const length = m.cachePrefixLength;
+          if (cacheEnabled && typeof length === "number" && Number.isInteger(length) && length > 0 && length < m.content.length) {
+            systemMessages.push({ type: "text", text: m.content.slice(0, length) });
+            systemBoundary = systemMessages.length - 1;
+            systemMessages.push({ type: "text", text: m.content.slice(length) });
+          } else {
+            systemMessages.push({ type: "text", text: m.content });
+            if (systemBoundary < 0) systemBoundary = systemMessages.length - 1;
+          }
+        }
         continue;
       }
       let blocks: unknown[];
@@ -681,13 +741,26 @@ export class LLMClient {
       }),
       stream: this.model.supports_streaming !== false,
     };
-    if (systemMessages.length) payload.system = systemMessages.join("\n\n");
+    if (systemMessages.length) payload.system = cacheEnabled ? systemMessages : systemMessages.map(block => block.text).join("\n\n");
     if (tools?.length) payload.tools = tools.map((tool) => ({
       name: tool.function.name,
       description: tool.function.description,
       input_schema: tool.function.parameters,
     }));
+    const importedBreakpoints = chatMessages.some(message => message.content.some(block =>
+      block && typeof block === "object" && "cache_control" in block));
+    if (cacheEnabled && !importedBreakpoints) {
+      // Three independent reuse levels: tools, static instructions, and the
+      // growing conversation. Automatic caching consumes one of four slots.
+      // Imported cache policies take precedence: adding our own could exceed
+      // four slots or put a short TTL before an imported longer TTL.
+      payload.cache_control = { type: "ephemeral" };
+      const toolBlocks = payload.tools as Array<Record<string, unknown>> | undefined;
+      if (toolBlocks?.length) toolBlocks[toolBlocks.length - 1].cache_control = { type: "ephemeral" };
+      if (systemBoundary >= 0) systemMessages[systemBoundary].cache_control = { type: "ephemeral" };
+    }
 
+    markPromptDispatched(messages);
     const resp = await postStream(url, {
       method: "POST",
       headers,
@@ -705,7 +778,7 @@ export class LLMClient {
       const body = await responseJson(resp, options) as {
         content?: Array<Record<string, unknown>>;
         stop_reason?: string;
-        usage?: { input_tokens?: number; output_tokens?: number };
+        usage?: AnthropicInputUsage & { output_tokens?: number };
       };
       if (!Array.isArray(body.content)) throw new Error("endpoint did not return a valid model completion");
       this.captureAnthropicContent(body.content);
@@ -715,9 +788,10 @@ export class LLMClient {
       if (body.content.some(block => block.type === "text")) options.diagnosticObserver?.content("text");
       this.finishReason = body.stop_reason ?? null;
       if (body.usage) {
-        const prompt = body.usage.input_tokens ?? 0;
+        const prompt = anthropicInputTokens(body.usage);
         const completion = body.usage.output_tokens ?? 0;
         this.usage = { prompt, completion, total: prompt + completion };
+        this.anthropicUsageComplete = typeof body.usage.input_tokens === "number" && typeof body.usage.output_tokens === "number";
       }
       for (const block of body.content) if (block.type === "text" && typeof block.text === "string") yield block.text;
       return;
@@ -732,6 +806,8 @@ export class LLMClient {
     let stopped = false;
     const blocks: Record<number, Record<string, unknown>> = {};
     const toolArguments: Record<number, string> = {};
+    const inputUsage: AnthropicInputUsage = {};
+    let outputUsageReported = false;
 
     try {
       while (!stopped) {
@@ -758,11 +834,12 @@ export class LLMClient {
           const event = chunk as {
             type?: string; index?: number; content_block?: Record<string, unknown>;
             delta?: { text?: string; partial_json?: string; thinking?: string; signature?: string; stop_reason?: string };
-            message?: { usage?: { input_tokens?: number; output_tokens?: number } };
-            usage?: { output_tokens?: number };
+            message?: { usage?: AnthropicInputUsage & { output_tokens?: number } };
+            usage?: AnthropicInputUsage & { output_tokens?: number };
             error?: { message?: string };
           };
           const type = event.type;
+          if (type === "content_block_start" || type === "content_block_delta") outputUsageReported = false;
           if (event.delta?.text || event.delta?.thinking || event.delta?.partial_json || event.content_block || type === "message_stop") markStreamProgress(reader);
           options.diagnosticObserver?.usageUpdate(event.message?.usage ?? event.usage);
           if (event.content_block?.type === "tool_use" || event.delta?.partial_json) options.diagnosticObserver?.content("tool");
@@ -771,13 +848,16 @@ export class LLMClient {
           if (event.delta?.stop_reason) this.finishReason = event.delta.stop_reason;
           if (type === "error") throw new Error(event.error?.message ?? "Anthropic stream failed");
           if (type === "message_start") {
-            const input = event.message?.usage?.input_tokens ?? 0;
+            if (event.message?.usage) updateAnthropicInputUsage(inputUsage, event.message.usage);
+            const input = anthropicInputTokens(inputUsage);
             const output = event.message?.usage?.output_tokens ?? 0;
             this.usage = { prompt: input, completion: output, total: input + output };
           } else if (type === "message_delta" && event.usage) {
-            const prompt = this.usage?.prompt ?? 0;
+            updateAnthropicInputUsage(inputUsage, event.usage);
+            const prompt = anthropicInputTokens(inputUsage);
             const completion = event.usage.output_tokens ?? this.usage?.completion ?? 0;
             this.usage = { prompt, completion, total: prompt + completion };
+            outputUsageReported ||= typeof event.usage.output_tokens === "number";
           } else if (type === "content_block_start") {
             blocks[event.index ?? 0] = { ...event.content_block };
             if (event.content_block?.type === "tool_use") toolArguments[event.index ?? 0] = "";
@@ -810,6 +890,7 @@ export class LLMClient {
       }
     }
     if (!stopped) throw new Error("Anthropic stream premature close: missing message_stop");
+    this.anthropicUsageComplete = outputUsageReported && typeof inputUsage.input_tokens === "number";
     const content = Object.keys(blocks).map(Number).sort((a, b) => a - b).map((index) => {
       const block = blocks[index];
       if (block.type === "tool_use") {

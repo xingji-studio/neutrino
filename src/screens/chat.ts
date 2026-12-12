@@ -38,28 +38,29 @@ import { computeInputWindow, cursorFromColumn, drawInputBox, drawScrollbar, wrap
 import { drawSpans, renderMarkdownText, type Line, type Span } from "../markdown.js";
 import { ellipsize, displayWidth } from "../width.js";
 import { sanitizeText } from "../sanitize.js";
-import { TaskRuntime, TaskControlError, currentTask, linkSignals, taskLimits, taskBudgetScope, resumeTaskSnapshot, blockedTaskSnapshot, type AgentStatus, type TaskSnapshot } from "../llm/runtime.js";
+import { TaskRuntime, TaskControlError, currentTask, linkSignals, taskLimits, taskBudgetScope, taskModelBudget, resumeTaskSnapshot, blockedTaskSnapshot, type AgentStatus, type TaskSnapshot } from "../llm/runtime.js";
 import { TaskClient } from "../tasks/service.js";
-import { prepareContext, outputAllowance, finalTaskReport } from "../llm/context.js";
+import { prepareContext, outputAllowance, finalTaskReport, measureMainPrompt, standardRuntimeNotice } from "../llm/context.js";
 import { StandardTask, STANDARD_FINISH, STANDARD_FINISH_DEFINITION, STANDARD_EVIDENCE_DEFINITION, type StandardFinishResult } from "../llm/standard.js";
 import { STANDARD_CHECK_DEFINITIONS, STANDARD_CHECK_TOOLS } from "../llm/standard-checks.js";
 import { FINISH_STEP_TOOL, FINISH_STEP_DEFINITION, finishPlanStep, preparePlan, settlePlan } from "../llm/plan.js";
 import { LLMClient, describeError } from "../llm/client.js";
+import { cacheableSystemMessage } from "../llm/prompt-cache.js";
 import { formatDelay } from "../llm/retry.js";
 import {
   advancePlan,
   buildPlannerInput,
   needsStandardPlan,
   STANDARD_PLANNING_CONTRACT,
+  standardPlanningOptions,
   lastRequestText,
   needsPlan,
-  parsePlan,
-  coalesceStandardPlan,
   planCardRows,
   planMessage,
   planRowsWidth,
   planTranscript,
   renderStepDirective,
+  resolveStandardPlan,
   resumePlan,
   stopPlan,
   type PlanRow,
@@ -332,6 +333,7 @@ export class ChatScreen extends Screen implements LiveAgent {
     if (configured) {
       if (typeof configured.reasoning === "boolean") this.model.reasoning = configured.reasoning;
       this.model.intensity = configured.intensity;
+      this.model.supports_json_output = configured.supports_json_output;
     }
     const savedIntensity = this.loadedIntensity ?? st.selectedIntensity;
     this.intensity = intensityForModel(configured, savedIntensity, loadConfig().default_intensity);
@@ -975,14 +977,7 @@ export class ChatScreen extends Screen implements LiveAgent {
 
   // ---- plan-first turns -------------------------------------------------
 
-  /**
-   * Run the planner agent over the current request.
-   *
-   * Returns null rather than throwing in every case where there is no usable
-   * plan — planning switched off, a one-step request, a provider that fails, an
-   * answer that is not a plan. The turn then runs exactly as it did before
-   * plan-first existed; a plan is an improvement, never a new way to fail.
-   */
+  /** Try one planner request and keep a usable plan, even when it has one work group. */
   private async makePlan(token: number): Promise<PlanState | null> {
     if (!planFirstEnabled()) return null;
     const request = lastRequestText(this.messages);
@@ -996,11 +991,13 @@ export class ChatScreen extends Screen implements LiveAgent {
     this.publishLive();
     try {
       const client = new LLMClient(this.model, this.modelProvider, this.intensity);
+      const runtime = currentTask()?.runtime;
       const answer = await client.complete(
         `${loadPlannerPrompt()}\n\n${STANDARD_PLANNING_CONTRACT}`,
         buildPlannerInput({ request, cwd: this.liveDir, transcript: planTranscript(this.messages) }),
         {
-          ...(currentTask()?.runtime.diagnostics ? { diagnostic: { role: "planning" as const } } : {}),
+          ...standardPlanningOptions(this.model, this.modelProvider, runtime),
+          ...(runtime?.diagnostics ? { diagnostic: { role: "planning" as const } } : {}),
           onRetry: (notice) => {
             this.retryNotice =
               `Planning — network hiccup, retrying in ${formatDelay(notice.delayMs)} ` +
@@ -1016,7 +1013,10 @@ export class ChatScreen extends Screen implements LiveAgent {
         this.lastPromptTokens = client.usage.prompt;
       }
       if (token !== this.turnToken) return null;
-      return coalesceStandardPlan(parsePlan(answer), request, this.liveDir);
+      const plan = resolveStandardPlan(answer, request, this.liveDir);
+      if (!plan && client.outcome?.error?.code === "output_limit") this.standardTask?.recordPlanningFallback("output_limit");
+      else if (!plan && client.outcome?.status === "completed") this.standardTask?.recordPlanningFallback("unusable_outline");
+      return plan;
     } catch {
       return null;
     } finally {
@@ -1053,13 +1053,15 @@ export class ChatScreen extends Screen implements LiveAgent {
    * own. Without a plan the turn runs in one pass, as before.
    */
   private async runTurn(token: number, turnMessages: Msg[], approvalContext: ApprovalContext): Promise<void> {
+    const taskConfig = loadConfig("standard");
     const runtime = new TaskRuntime({
       executionMode: this.activeAgentMode,
       request: approvalContext.prompt, priorUserRequests: approvalContext.priorUserRequests,
+      latestInput: lastRequestText(turnMessages),
       previousTask: this.taskRuntime?.snapshot() ?? this.lastTask,
-      cwd: this.liveDir, signal: this.turnAbort?.signal, limits: taskLimits(loadConfig("standard")),
-      budgetScope: taskBudgetScope(loadConfig("standard")),
-      goalTokenBudget: this.goals.remainingTokens(),
+      cwd: this.liveDir, signal: this.turnAbort?.signal, limits: taskLimits(taskConfig),
+      budgetScope: taskBudgetScope(taskConfig), ...taskModelBudget(taskConfig),
+      goal: this.goals.snapshot() ?? undefined,
       journalDir: path.join(sessionDir("standard"), "tasks", path.basename(this.sessionId || "unsaved")),
     });
     this.taskRuntime = runtime;
@@ -1131,10 +1133,10 @@ export class ChatScreen extends Screen implements LiveAgent {
     if (plan) {
       this.plan = plan;
       if (currentTask()) currentTask()!.runtime.plan = plan;
-      // The plan is an ordinary assistant message: it is saved, folded, replayed
-      // and sent back to the model exactly like any other answer, so later turns
-      // (and the user) still know what was agreed.
-      this.messages.push({ role: "assistant", content: planMessage(plan) });
+      const apiMessages = this.buildApiMessages(this.turnView(turnMessages));
+      const activePlan = { role: "assistant" as const, content: planMessage(plan) };
+      apiMessages.push(activePlan);
+      this.messages.push({ ...activePlan });
       // Opening the card is the point of planning: the steps were asked for up
       // front, so they are shown up front. A click or Esc closes it again.
       this.showInfo = true;
@@ -1146,12 +1148,15 @@ export class ChatScreen extends Screen implements LiveAgent {
       for (let i = 0; i < plan.steps.length; i++) {
         if (token !== this.turnToken) return;
         this.setStep(i, "active");
-        const directive = renderStepDirective(template, plan, i);
+        const step = standardRuntimeNotice(renderStepDirective(template, plan, i));
+        apiMessages.push(step);
         const finished = await this.agentLoop(
-          this.buildApiMessages(this.turnView(turnMessages), directive),
+          apiMessages,
           token,
           approvalContext,
           i === plan.steps.length - 1,
+          step,
+          activePlan,
         );
         if (token !== this.turnToken) return;
         this.setStep(i, currentTask()?.signal.aborted ? "cancelled" : finished ? "done" : this.taskOutcome === "partial" ? "blocked" : "failed");
@@ -1159,6 +1164,10 @@ export class ChatScreen extends Screen implements LiveAgent {
         // succeeded, and the user has to see the failure before anything runs on
         // top of it.
         if (!finished) break;
+        if (this.standardTask?.state.status === "completed") {
+          for (let remaining = i + 1; remaining < plan.steps.length; remaining++) this.setStep(remaining, "skipped");
+          break;
+        }
       }
     } else {
       await this.agentLoop(this.buildApiMessages(this.turnView(turnMessages)), token, approvalContext);
@@ -1360,15 +1369,13 @@ export class ChatScreen extends Screen implements LiveAgent {
     this.onTurnFinished();
   }
 
-  private buildApiMessages(messages = this.messages, directive = ""): ApiMessage[] {
-    // A step directive extends the system prompt rather than adding a user
-    // message: the plan is an instruction, not something the user just said.
-    const prompt = loadAgentPrompt(this.activeAgentMode) + this.goals.instructions();
+  private buildApiMessages(messages = this.messages): ApiMessage[] {
+    const stablePrompt = loadAgentPrompt(this.activeAgentMode);
+    const prompt = stablePrompt + this.goals.instructions();
     const standard = this.standardTask?.runtime === currentTask()?.runtime ? this.standardTask : null;
-    const system = standard ? prompt + `\n\n${standard.runtime.instructions()}\n\n${standard.instructions()}` +
-      (directive ? `\n\n${directive}` : "") : (directive ? `${prompt}\n\n${directive}` : prompt) +
+    const system = standard ? prompt + `\n\n${standard.runtime.instructions()}\n\n${standard.instructions()}` : prompt +
       (currentTask() ? `\n\n${currentTask()!.runtime.instructions()}` : "");
-    const api: ApiMessage[] = [{ role: "system", content: system }];
+    const api: ApiMessage[] = [cacheableSystemMessage(system, stablePrompt)];
     for (const m of modelHistory(messages, this.context)) {
       if (m.role === "user" || m.role === "assistant") {
         api.push({ role: m.role, content: m.content });
@@ -1388,38 +1395,53 @@ export class ChatScreen extends Screen implements LiveAgent {
    * cut short (paused, superseded, or failed). The caller owns the turn's end,
    * because a planned turn runs this once per step.
    */
-  private async agentLoop(apiMessages: ApiMessage[], token: number, approvalContext: ApprovalContext, finalStandardStep = true): Promise<boolean> {
+  private async agentLoop(apiMessages: ApiMessage[], token: number, approvalContext: ApprovalContext,
+    finalStandardStep = true, activeStep?: ApiMessage, activePlan?: ApiMessage): Promise<boolean> {
     const standardContext = this.standardTask?.runtime === currentTask()?.runtime ? this.standardTask : null;
     const standard = finalStandardStep ? standardContext : null;
     const preciseEditing = this.activeAgentMode === "standard";
-    const tools = this.activeAgentMode === "ptc"
-      ? [...getToolDefinitions({ preciseEditing }), (await import("../llm/codemode.js")).getCodeToolDefinition()] : getToolDefinitions({ preciseEditing });
-    if (standardContext) {
-      tools.push(STANDARD_EVIDENCE_DEFINITION, ...STANDARD_CHECK_DEFINITIONS);
-      if (standard) tools.push(STANDARD_FINISH_DEFINITION);
-      apiMessages[0] = { ...apiMessages[0], content: `${apiMessages[0].content ?? ""}\n\n${standardContext.evidenceBrief()}` };
-    }
+    const tools = getToolDefinitions({ preciseEditing,
+      budgetedStandardPrompt: standardContext?.runtime.budgetOutputFloor !== undefined ? apiMessages[0]?.content : undefined });
+    if (this.activeAgentMode === "ptc") tools.push((await import("../llm/codemode.js")).getCodeToolDefinition());
+    if (standardContext) tools.push(STANDARD_EVIDENCE_DEFINITION, ...STANDARD_CHECK_DEFINITIONS, STANDARD_FINISH_DEFINITION);
     let emptyReplies = 0;
     try {
       while (true) {
         if (token !== this.turnToken) return false;
-        // Keep the payload inside budget during a long single turn: once the
-        // context is too large, drop the body of older tool results.
-        apiMessages = this.trimApiMessages(apiMessages);
-        if (currentTask()) await prepareContext({
-          messages: apiMessages, tools, capacity: modelContextWindow(this.modelProvider, this.model, "standard"),
+        if (!standardContext) this.trimApiMessages(apiMessages);
+        const workspaceProgress = standardContext?.workspaceProgressNotice();
+        if (workspaceProgress) apiMessages.push(standardRuntimeNotice(workspaceProgress, "workspace"));
+        const projectScripts = standardContext?.projectScriptsNotice();
+        if (projectScripts) apiMessages.push(standardRuntimeNotice(projectScripts, "project-scripts"));
+        const progressNotice = standardContext?.executionProgressNotice(activeStep);
+        if (progressNotice) apiMessages.push(standardRuntimeNotice(progressNotice));
+        const budgetNotice = standardContext?.workingBudgetNotice();
+        if (budgetNotice) apiMessages.push(standardRuntimeNotice(budgetNotice, true));
+        const runtime = currentTask()?.runtime;
+        const capacity = modelContextWindow(this.modelProvider, this.model, "standard");
+        const outputLimit = outputAllowance(capacity, runtime?.outputLimit);
+        const availableTools = standardContext?.workingToolDefinitions(tools) ?? tools;
+        if (runtime) await prepareContext({
+          messages: apiMessages, tools: availableTools, capacity, outputLimit: runtime.outputLimit,
           createClient: () => new LLMClient(this.model, this.modelProvider, this.intensity),
           stream: { signal: currentTask()!.runtime.signal, cancelled: () => token !== this.turnToken || this.paused },
           onUsage: usage => { this.tokens.prompt += usage.prompt; this.tokens.completion += usage.completion; },
-          ...(standardContext ? { workingSet: true, onCheckpoint: stats => standardContext.runtime.note("standard_context_checkpoint", stats), remainingBudget: currentTask()!.runtime.remainingRequestTokens(), evidenceBrief: standardContext.evidenceBrief() } : {}),
+          ...(standardContext ? { workingSet: true, reservedReview: standardContext.runtime.budgetOutputFloor !== undefined,
+            activePlan, activeStep, previousMainPrompt: standardContext.previousMainPrompt,
+            onCheckpoint: stats => standardContext.runtime.note("standard_context_checkpoint", stats),
+            fitBudgetTools: packed => standardContext.prepareWorkingRequest(packed, availableTools, outputLimit).tools,
+            remainingBudget: standardContext.runtime.remainingRequestTokens(), budgetOutputFloor: standardContext.runtime.budgetOutputFloor,
+            evidenceBrief: (maxEntries, alreadyShown) => standardContext.evidenceBrief(maxEntries, alreadyShown) } : {}),
         });
+        const workingRequest = standardContext?.prepareWorkingRequest(apiMessages, availableTools, outputLimit);
+        const inputBytes = workingRequest?.inputBytes ?? 0;
         const client = new LLMClient(this.model, this.modelProvider, this.intensity);
         let content = "";
         let hasContent = false;
         let aborted = false;
 
-        for await (const chunk of client.streamTurn(apiMessages, tools, {
-          maxOutputTokens: outputAllowance(modelContextWindow(this.modelProvider, this.model)),
+        for await (const chunk of client.streamTurn(apiMessages, workingRequest?.tools ?? availableTools, {
+          maxOutputTokens: outputLimit,
           // A retried request can go quiet for up to 160s, so the status line
           // says why instead of looking hung. The moment the user pauses or a
           // newer turn takes over, the backoff is dropped instead of waited out.
@@ -1456,6 +1478,9 @@ export class ChatScreen extends Screen implements LiveAgent {
           this.tokens.prompt += client.usage.prompt;
           this.tokens.completion += client.usage.completion;
           this.lastPromptTokens = client.usage.prompt;
+          if (standardContext && client.usage.prompt > 0 && client.outcome?.status === "completed") {
+            standardContext.previousMainPrompt = measureMainPrompt(apiMessages, inputBytes, client.usage.prompt, standardContext.previousMainPrompt);
+          }
         } else {
           this.tokens.completion += Math.max(1, Math.ceil(content.length / 4));
         }
@@ -1487,27 +1512,30 @@ export class ChatScreen extends Screen implements LiveAgent {
           const recovery = standardContext.recoverOutputLimit();
           if (recovery) {
             this.streamingContent = null;
-            apiMessages.push({ role: "user", content: recovery });
+            apiMessages.push(standardRuntimeNotice(recovery));
             continue;
           }
         }
         if (client.outcome?.status === "failed") {
           const recorded = currentTask()?.runtime.evidence.length ? currentTask()!.runtime.partialReport() : "";
           const message = client.outcome.error?.message ?? "Model request failed";
+          const partial = client.outcome.error?.code === "model_refusal" ? "" : content;
           this.taskOutcome = recorded ? "partial" : "failed";
           this.streamingContent = null;
-          this.messages.push({ role: "assistant", content: content +
-            (content.includes(message) ? "" : `\n[Error: ${message}]`) + (recorded ? `\n\n${recorded}` : "") });
+          this.messages.push({ role: "assistant", content: partial +
+            (partial.includes(message) ? "" : `\n[Error: ${message}]`) + (recorded ? `\n\n${recorded}` : "") });
           return false;
         }
         const toolCalls = client.toolCalls;
         if (toolCalls.length === 0) {
+          if (standardContext && content.trim()) apiMessages.push({ role: "assistant", content,
+            reasoning_content: client.reasoningContent ?? "",
+            ...(client.anthropicContent.length ? { anthropic_content: client.anthropicContent } : {}) });
           if (standard) {
             const feedback = standard.naturalCompletion();
             if (feedback) {
               this.streamingContent = null;
-              if (content.trim()) apiMessages.push({ role: "assistant", content });
-              apiMessages.push({ role: "user", content: feedback });
+              apiMessages.push(standardRuntimeNotice(feedback));
               continue;
             }
           }
@@ -1541,6 +1569,7 @@ export class ChatScreen extends Screen implements LiveAgent {
           })),
         });
 
+        const fileReadsInBatch = standardContext ? toolCalls.filter(call => call.name === "read_file").length : 0;
         for (const tc of toolCalls) {
           if (token !== this.turnToken || this.paused) return false;
           const args = parseArgs(tc.arguments);
@@ -1554,7 +1583,8 @@ export class ChatScreen extends Screen implements LiveAgent {
           // them. The loop awaits a promise that the UI resolves.
           const decision = await this.requestApproval(tc.name, standardContext?.approvalArguments(tc.name, args) ?? args, {
             ...approvalContext,
-            context: captureApprovalContext(apiMessages).context,
+            context: captureApprovalContext(apiMessages, { conciseActivity: Boolean(standardContext) }).context,
+            separateProposal: standardContext ? true : undefined,
           });
           if (token !== this.turnToken || this.paused) return false;
           if (decision.source !== "prompt" && decision.source !== "input") {
@@ -1592,20 +1622,20 @@ export class ChatScreen extends Screen implements LiveAgent {
                 if (tc.name === "read_task_evidence") return standardContext.readEvidence(args);
                 if (STANDARD_CHECK_TOOLS.has(tc.name)) return standardContext.controlTool(tc.name, args,
                   (command, cwd) => executeTool("run_command", { command, reason: args.reason }, cwd));
-                if (!standard) return "[Error: whole-task completion is only available at the final step]";
+                if (!finalStandardStep && !standardContext.canSubmitDuringPlan) return "[Error: record successful work or a check before proposing early completion]";
                 if (toolCalls.length !== 1) {
-                  standardFinish = standard.invalidCompletion("finish_standard_task must be called alone after other tools settle");
+                  standardFinish = standardContext.invalidCompletion("finish_standard_task must be called alone after other tools settle");
                   return JSON.stringify(standardFinish);
                 }
-                standardFinish = await standard.finish(args, {
+                standardFinish = await standardContext.finish(args, {
                   createClient: () => new LLMClient(this.model, this.modelProvider, this.intensity),
                   capacity: modelContextWindow(this.modelProvider, this.model),
                   cancelled: () => token !== this.turnToken || this.paused,
                   onUsage: usage => { this.tokens.prompt += usage.prompt; this.tokens.completion += usage.completion; },
                   inspect: async readArgs => {
                     const runtime = currentTask()!.runtime;
-                    const decision = await this.requestApproval("read_file", readArgs, { ...approvalContext,
-                      context: captureApprovalContext(apiMessages).context });
+                    const decision = await this.requestApproval("read_file", readArgs, { ...approvalContext, separateProposal: true,
+                      context: captureApprovalContext(apiMessages, { conciseActivity: true }).context });
                     if (!decision.approved) {
                       const denied = `[Not executed: independent read approval denied (${decision.source}): ${decision.reason}]`;
                       runtime.recordTool("read_file", readArgs, denied, "denied");
@@ -1625,20 +1655,21 @@ export class ChatScreen extends Screen implements LiveAgent {
           }
           // A clear starts a different transcript while an old tool may finish.
           if (!this.messages.includes(toolMsg)) return false;
-          if (standardContext?.required) {
+          if (standardContext?.required && !toolMsg.evidenceId) {
             const evidence = currentTask()?.runtime.evidence.at(-1);
             if (evidence) { toolMsg.evidenceId = evidence.id; toolMsg.executionStatus = evidence.status; }
           }
           toolMsg.result = result;
           this.save();
           if (token !== this.turnToken || this.paused) return false;
-          if (standardFinish?.completed && !standard!.acceptedArtifactsCurrent()) {
-            standardFinish = standard!.invalidCompletion("Artifacts changed after completion review. Read the current artifacts and refresh affected checks before retrying completion.");
+          if (standardFinish?.completed && !standardContext!.acceptedArtifactsCurrent()) {
+            standardFinish = standardContext!.invalidCompletion("Artifacts changed after completion review. Read the current artifacts and refresh affected checks before retrying completion.");
             result = toolMsg.result = JSON.stringify(standardFinish);
             this.save();
           }
-          apiMessages.push({ role: "tool", tool_call_id: tc.id, content: toolMsg.evidenceId && this.standardTask?.required
-            ? `${result}\n[Task evidence: ${toolMsg.evidenceId}; status=${toolMsg.executionStatus}]` : result });
+          apiMessages.push(standardContext?.modelToolMessage(toolMsg, tc.id, apiMessages, fileReadsInBatch) ?? {
+            role: "tool", content: result, tool_call_id: tc.id,
+          });
           if (standardFinish?.settled) {
             this.taskOutcome = standardFinish.completed ? "completed" : "partial";
             this.messages.push({ role: "assistant", content: standardFinish.report });
@@ -1714,8 +1745,10 @@ export class ChatScreen extends Screen implements LiveAgent {
     const linked = linkSignals(signal, currentTask()?.signal);
     signal = linked.signal;
     try {
-      currentTask()?.runtime.assertTool(tool, args);
-      const plugins = currentTask()?.runtime.plugins;
+      const runtime = currentTask()?.runtime;
+      runtime?.assertTool(tool, args);
+      if (this.standardTask && this.standardTask.runtime === runtime) this.standardTask.validateApproval(tool, args);
+      const plugins = runtime?.plugins;
       if (plugins) await plugins.guardTool(tool, args);
     }
     catch (error) { linked.dispose(); return { approved: false, source: "input", reason: error instanceof Error ? error.message : String(error) }; }
@@ -2247,20 +2280,17 @@ export class ChatScreen extends Screen implements LiveAgent {
    * context is over the threshold, blank out all but the most recent tool
    * results. Their full text stays in the visible log, which is collapsible.
    */
-  private trimApiMessages(apiMessages: ApiMessage[]): ApiMessage[] {
+  private trimApiMessages(apiMessages: ApiMessage[]): void {
     const threshold = this.compressThreshold();
-    if (threshold <= 0 || this.lastPromptTokens < threshold) return apiMessages;
+    if (threshold <= 0 || this.lastPromptTokens < threshold) return;
     const toolIdx: number[] = [];
     for (let i = 0; i < apiMessages.length; i++) {
       if (apiMessages[i].role === "tool") toolIdx.push(i);
     }
     const dropCount = toolIdx.length - COMPACT_KEEP;
-    if (dropCount <= 0) return apiMessages;
-    const copy = apiMessages.slice();
     for (let k = 0; k < dropCount; k++) {
-      copy[toolIdx[k]] = { ...copy[toolIdx[k]], content: "[tool output omitted to save context]" };
+      apiMessages[toolIdx[k]] = { ...apiMessages[toolIdx[k]], content: "[tool output omitted to save context]" };
     }
-    return copy;
   }
 
   private retainStreamingContent(): void {

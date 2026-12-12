@@ -17,7 +17,10 @@ const self = fileURLToPath(import.meta.url);
 if (process.argv.includes("--supervise")) {
   let ownership: TaskController;
   try { ownership = new TaskController(path.join(NEUTRINO_DIR, "tasks", "supervisor"), String(process.pid), "Supervise task execution service"); }
-  catch { process.exit(0); }
+  catch (error) {
+    log(`supervisor_lease_failed ${error instanceof Error ? error.message : String(error)}`);
+    process.exit(0);
+  }
   let child: ReturnType<typeof spawn> | undefined;
   let stopping = false;
   let failures: number[] = [];

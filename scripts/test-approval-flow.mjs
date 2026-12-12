@@ -7,12 +7,11 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 
-// The session inherits the saved approval mode, so it must not be the
-// developer's own config: with approval_mode "auto" saved, the risky call is
-// reviewed instead of parked and this test would wait for a human forever.
+// Keep the fixture's sessions and settings in a temporary home.
 const testHome = fs.mkdtempSync(path.join(os.tmpdir(), "neutrino-approval-flow-"));
 process.env.HOME = testHome;
 process.env.USERPROFILE = testHome;
+process.env.NEUTRINO_HOME = path.join(testHome, ".neutrino");
 process.env.NEUTRINO_PLAN = "off";
 const { SESSION_DIR } = await import("../dist/config.js");
 const { WebSession } = await import("../dist/web/session.js");
@@ -39,8 +38,7 @@ async function waitFor(predicate, label, timeoutMs = 8000) {
   return false;
 }
 
-// One OpenAI-compatible endpoint: a tool call on the first hop, prose once the
-// tool result comes back, so the agent loop terminates.
+// One OpenAI-compatible endpoint that ends the fixture after the tool decision.
 function startLlm() {
   const server = http.createServer((req, res) => {
     let raw = "";
@@ -57,32 +55,20 @@ function startLlm() {
       }
       res.writeHead(200, { "Content-Type": "text/event-stream" });
       const send = (payload) => res.write(`data: ${JSON.stringify(payload)}\n\n`);
-      if (hasToolResult) {
-        send({ choices: [{ delta: { content: "finished" } }] });
-      } else {
-        send({
-          choices: [
-            {
-              delta: {
-                tool_calls: [
-                  {
-                    index: 0,
-                    id: "call_1",
-                    type: "function",
-                    function: {
-                      name: "run_command",
-                      arguments: JSON.stringify({
-                        command: "git clean -fdx __approval_probe__",
-                        reason: "remove the probe directory the test created",
-                      }),
-                    },
-                  },
-                ],
-              },
-            },
-          ],
-        });
-      }
+      const call = hasToolResult ? {
+        id: "finish",
+        name: "finish_standard_task",
+        args: {
+          status: "partial", report: "Recorded the approval decision.", checks: [], artifact_paths: [],
+          unresolved: ["Independent verification is outside the approval fixture."], reason: "end the approval fixture",
+        },
+      } : {
+        id: "cleanup",
+        name: "run_command",
+        args: { command: "git clean -fdx __approval_probe__", reason: "remove the probe directory the test created" },
+      };
+      send({ choices: [{ delta: { tool_calls: [{ index: 0, id: call.id, type: "function",
+        function: { name: call.name, arguments: JSON.stringify(call.args) } }] } }] });
       send({ usage: { prompt_tokens: 4, completion_tokens: 1 } });
       res.write("data: [DONE]\n\n");
       res.end();
@@ -106,6 +92,7 @@ function makeSession(id, llmPort) {
     provider: "openai",
     model: model.name,
     intensity: "Medium",
+    approval_mode: "request",
     messages: [],
     tokens: { prompt: 0, completion: 0 },
   };

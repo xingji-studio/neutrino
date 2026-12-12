@@ -11,8 +11,8 @@ process.env.NEUTRINO_PLAN = "off";
 const { TaskRuntime, taskBudgetScope } = await import("../dist/llm/runtime.js");
 const { LLMClient } = await import("../dist/llm/client.js");
 const { runSubAgent } = await import("../dist/llm/subagent.js");
-const { finalTaskReport } = await import("../dist/llm/context.js");
-const { executeTool, getSubAgentToolDefinitions } = await import("../dist/llm/tools.js");
+const { finalTaskReport, inputTokenBound, trackContextEvidence } = await import("../dist/llm/context.js");
+const { executeTool, getSubAgentToolDefinitions, getToolDefinitions } = await import("../dist/llm/tools.js");
 const { saveConfig, loadConfig, loadSession } = await import("../dist/config.js");
 const { WebSession } = await import("../dist/web/session.js");
 const { ChatScreen } = await import("../dist/screens/chat.js");
@@ -21,8 +21,8 @@ const model = { name: "budget-fixture", url: "https://fixture.invalid/v1", api_k
 const client = () => new LLMClient(model, "Fixture", "High");
 const allowed = async () => ({ approved: true, source: "prompt", reason: "Fixture" });
 const call = (name, args, id = "T1") => ({ id, type: "function", function: { name, arguments: JSON.stringify(args) } });
-const event = (content, calls = []) => new Response(
-  `data: ${JSON.stringify({ choices: [{ delta: { content, tool_calls: calls.map((item, index) => ({ index, ...item })) } }] })}\n\ndata: [DONE]\n\n`,
+const event = (content, calls = [], usage) => new Response(
+  `data: ${JSON.stringify({ choices: [{ delta: { content, tool_calls: calls.map((item, index) => ({ index, ...item })) } }], usage })}\n\ndata: [DONE]\n\n`,
   { headers: { "Content-Type": "text/event-stream" } },
 );
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -120,18 +120,91 @@ try {
   const strict = new TaskRuntime({ request: "Verify records and export the chart", limits: { modelRequests: 2 }, journalDir: path.join(home, "journal") });
   await strict.run(async () => {
     await client().complete("system", "Initial work", { maxOutputTokens: 32 });
-    strict.recordTool("run_command", { command: "verify.py" }, "== source records\n365 records passed the independent mapping check", "completed");
+    const verification = strict.recordTool("run_command", { command: "verify.py" },
+      "== source records\n365 records passed the independent mapping check", "completed");
+    const toolMessage = { role: "tool", content: verification.result + `\n[Task evidence: ${verification.id}; status=completed]` };
+    trackContextEvidence(toolMessage, verification);
+    const longResult = `LONG_EVIDENCE_HEAD\n${"recorded details ".repeat(280)}\nLONG_EVIDENCE_TAIL`;
+    const longEvidence = strict.recordTool("run_command", { command: "verify-long-output.py" }, longResult, "completed");
+    const longToolMessage = { role: "tool", content: longResult + `\n[Task evidence: ${longEvidence.id}; status=completed]` };
+    trackContextEvidence(longToolMessage, longEvidence);
     const stopped = client();
     await stopped.complete("system", "Export the chart", { maxOutputTokens: 32 });
     assert.equal(stopped.outcome.error.code, "request_budget");
-    const report = await finalTaskReport(strict, client, undefined, [{ role: "assistant", content: "Cross-check completed; export is the only remaining step." }]);
+    const report = await finalTaskReport(strict, client, undefined, [
+      { role: "system", content: "Stable task instructions shared with the executor." },
+      { role: "user", content: strict.originalRequest },
+      toolMessage, { role: "assistant", content: "Cross-check completed; export is the only remaining step." },
+      longToolMessage, { role: "user", content: strict.originalRequest },
+    ]);
     assert.match(report, /request_budget; scope=task; used=1; limit=2/);
     assert.match(reportingRequest.messages[1].content, /365 records passed the independent mapping check/);
     assert.match(reportingRequest.messages[1].content, /export is the only remaining step/);
+    assert.ok(reportingRequest.messages[0].content.startsWith("Stable task instructions shared with the executor."));
+    assert.match(reportingRequest.messages[0].content, /Do not claim the entire task succeeded/);
+    const payload = JSON.parse(reportingRequest.messages[1].content);
+    assert.deepEqual(payload.context[0], { role: "tool", evidence_id: verification.id });
+    assert.equal(payload.evidence[0].result, verification.result);
+    assert.deepEqual(payload.context[2], { role: "tool", evidence_id: longEvidence.id });
+    assert.ok(!payload.context.some(entry => entry.role === "user" && entry.content === strict.originalRequest));
+    const longRecord = payload.evidence.find(entry => entry.id === longEvidence.id);
+    assert.match(longRecord.result, /^LONG_EVIDENCE_HEAD/);
+    assert.match(longRecord.result, /LONG_EVIDENCE_TAIL$/);
+    assert.ok(longRecord.result.length < longEvidence.result.length, "the linked recent record retains the bounded report excerpt");
+    assert.equal(reportingRequest.messages[1].content.match(/365 records passed/g).length, 1);
   });
   assert.equal(strict.snapshot().counts.modelRequests, 2);
   assert.match(fs.readFileSync(strict.snapshot().journal, "utf8"), /"type":"budget_stopped"/);
   strict.finish("partial");
+
+  const handoffTask = new TaskRuntime({ request: "Implement and verify the parser.", executionMode: "standard",
+    budgetScope: "task", limits: { tokens: 100_000 }, reviewReserve: 20_000 });
+  const handoffModel = { ...model, name: "deepseek-flash" };
+  globalThis.fetch = async (_url, init) => {
+    reportingRequest = JSON.parse(init.body);
+    return event("The parser was updated and the scoped check passed. Finish independent verification.");
+  };
+  await handoffTask.run(async () => {
+    handoffTask.plan = { goal: "Implement and verify", steps: [{ title: "Verify parsing failures", status: "active" }] };
+    const edit = handoffTask.recordTool("edit_file", { path: "parser.ts" }, "Updated parser", "completed");
+    const oldBuild = handoffTask.recordTool("run_command", { command: "npm run build" }, "built older version", "completed");
+    const build = handoffTask.recordTool("run_command", { command: "npm run build" }, "build failed", "failed");
+    const suite = handoffTask.recordTool("run_command", { command: "npm test" }, "suite passed", "completed");
+    for (const command of ["git diff --stat", "git status --short", "npm test | tail -1"]) {
+      handoffTask.recordTool("run_command", { command }, "inspection", "completed");
+    }
+    const check = handoffTask.recordTool("run_task_check", { command: "node verify.mjs" }, "Parser check passed", "completed");
+    for (let fixture = 0; fixture < 3; fixture++) {
+      handoffTask.recordTool("run_task_check", { command: `node verify.mjs ${fixture}` }, "Fixture is missing", "failed");
+    }
+    const contexts = [{ role: "system", content: "Stable executor policy." }];
+    for (let index = 0; index < 18; index++) {
+      const read = handoffTask.recordTool("read_file", { path: `module-${index}.ts` }, "Detailed source. ".repeat(450), "completed");
+      const message = { role: "tool", content: read.result };
+      trackContextEvidence(message, read);
+      contexts.push(message);
+    }
+    assert.throws(() => handoffTask.request(90_000, 4096), /budget/);
+    const report = await finalTaskReport(handoffTask, () => new LLMClient(handoffModel, "DeepSeek", "Max"), undefined, contexts);
+    assert.match(report, /Task result is partial: token_budget/);
+    assert.match(report, /the scoped check passed/);
+    assert.deepEqual(reportingRequest.thinking, { type: "disabled" });
+    assert.equal(reportingRequest.max_tokens, 1024);
+    const payload = JSON.parse(reportingRequest.messages[1].content);
+    assert.ok(payload.evidence.some(entry => entry.id === edit.id && entry.result === "Updated parser"));
+    assert.ok(payload.evidence.some(entry => entry.id === check.id && entry.result === "Parser check passed"));
+    assert.ok(!payload.evidence.some(entry => entry.id === oldBuild.id));
+    assert.ok(payload.evidence.some(entry => entry.id === build.id && entry.status === "failed"));
+    assert.ok(payload.evidence.some(entry => entry.id === suite.id && entry.result === "suite passed"));
+    assert.equal(payload.evidence.filter(entry => entry.name === "run_task_check" && entry.status === "failed").length, 2);
+    assert.equal(payload.evidence.filter(entry => entry.status === "failed").length, 3);
+    assert.equal(payload.evidence.filter(entry => entry.name === "read_file").length, 1);
+    assert.deepEqual(payload.plan, [{ title: "Verify parsing failures", status: "active" }]);
+    const fallback = await finalTaskReport(handoffTask, () => { throw new Error("Fixture: reporter unavailable"); });
+    assert.match(fallback, /edit_file parser\.ts/);
+    assert.match(fallback, /run_task_check node verify\.mjs/);
+  });
+  handoffTask.finish("partial");
 
   const tiny = new TaskRuntime({ request: "Strict tiny cap", limits: { tokens: 10, agentRuns: 1 } });
   await tiny.run(async () => {
@@ -147,6 +220,40 @@ try {
   });
   tiny.finish("partial");
   console.log("ok budgets: explicit task limits retain current verification evidence and precise stop diagnostics");
+
+  const reserved = new TaskRuntime({ request: "Verify the delivered fixture.", executionMode: "standard",
+    limits: { tokens: 100_000 }, reviewReserve: 30_000, outputLimit: 32_768 });
+  await reserved.run(async () => {
+    reserved.request(57_000, 10_000).settle(60_000);
+    assert.equal(reserved.remainingRequestTokens(), 10_000);
+    const nearBoundary = reserved.request(1000, 9000);
+    assert.equal(nearBoundary.outputTokens, 8488, "room remains for the provider payload framing");
+    nearBoundary.settle(0);
+    const outputs = [];
+    globalThis.fetch = async (_url, init) => {
+      outputs.push(JSON.parse(init.body).max_tokens);
+      return Response.json({ choices: [{ finish_reason: "stop", message: { content: "verified" } }],
+        usage: { prompt_tokens: 900, completion_tokens: 100, total_tokens: 1000 } });
+    };
+    const actor = client();
+    assert.equal(await actor.complete("system", "Prepare completion."), "verified");
+    assert.ok(outputs[0] >= 4096 && outputs[0] < 10_000);
+    const review = reserved.request(800, 20_000, false, "verification");
+    assert.equal(reserved.remainingRequestTokens(), 9000);
+    review.settle(1000);
+    assert.equal(reserved.remainingRequestTokens(), 9000);
+    const blocked = client();
+    await blocked.complete("system", "x".repeat(9000));
+    assert.equal(blocked.outcome.error.code, "token_budget");
+    assert.equal(outputs.length, 1);
+    const verifier = client();
+    assert.equal(await verifier.complete("system", "Check the actual output.", { diagnostic: { role: "verification" } }), "verified");
+    assert.equal(outputs[1], 32_768);
+    assert.equal(reserved.remainingRequestTokens(), 9000);
+    assert.equal(reserved.tokensUsed, 63_000);
+  });
+  reserved.finish("partial");
+  console.log("ok budgets: actual actor payload fits its remainder and independent review can use the reserved share");
 
   fs.writeFileSync(path.join(home, "fixture.txt"), "Verified fixture");
   // Run actual LLM accounting through both UI drivers, rather than mocking streamTurn.
@@ -197,6 +304,65 @@ try {
     }
   }
   console.log("ok budgets: Web and terminal drivers complete past default quotas and honor explicit task limits");
+
+  const workingBudget = 80_000;
+  saveConfig({ ...loadConfig(), auto_title: false, task_budget_scope: "task", task_max_requests: 10,
+    task_max_tools: 20, task_max_tokens: 180_000, task_review_reserve_tokens: 100_000, task_max_output_tokens: 32_768,
+    task_timeout_ms: 10_000 });
+  for (const kind of ["web", "terminal"]) {
+    const request = "Inspect the sample text fixture.";
+    let fullTools, compactTools, sent = 0;
+    globalThis.fetch = async (_url, init) => {
+      const body = JSON.parse(init.body);
+      assert.ok(body.messages.some(message => message.role === "user" && message.content === request));
+      sent++;
+      const read = tools => tools.find(tool => tool.function.name === "read_file").function;
+      if (sent === 1) {
+        fullTools = body.tools;
+        const fallback = read(getToolDefinitions({ preciseEditing: true, budgetedStandardPrompt: "An asset-less system prompt" }));
+        assert.equal(fallback.parameters.properties.reason.description, read(getToolDefinitions({ preciseEditing: true })).parameters.properties.reason.description);
+        assert.equal(read(fullTools).parameters.properties.reason.description, "Explain why this call is needed for the request.");
+        assert.ok(body.messages[0].content.includes("Never claim in it that the user already"));
+        const minOutputFraming = 4096 + 512;
+        const remaining = inputTokenBound({ messages: body.messages, tools: fullTools }) + minOutputFraming - 1200;
+        const used = workingBudget - remaining;
+        return event("", [call("read_file", { path: "fixture.txt", reason: "Inspect fixture" }, "read")],
+          { prompt_tokens: used - 100, completion_tokens: 100, total_tokens: used });
+      }
+      assert.deepEqual(body.tools.map(tool => tool.function.name), fullTools.map(tool => tool.function.name));
+      assert.equal(read(body.tools).description, read(fullTools).description);
+      assert.deepEqual(read(body.tools).parameters.required, read(fullTools).parameters.required);
+      assert.equal(read(body.tools).parameters.properties.reason.description, undefined);
+      assert.deepEqual(body.tools.find(tool => tool.function.name === "run_task_check"),
+        fullTools.find(tool => tool.function.name === "run_task_check"));
+      assert.ok(body.max_tokens >= 4096 && body.max_tokens < 32_768);
+      const usage = { prompt_tokens: 500, completion_tokens: 100, total_tokens: 600 };
+      if (sent === 2) {
+        compactTools = body.tools;
+        return event("", [call("list_files", { path: ".", reason: "Confirm fixture location" }, "list")], usage);
+      }
+      assert.equal(sent, 3);
+      assert.deepEqual(body.tools, compactTools);
+      return event("The fixture contains Verified fixture.", [], usage);
+    };
+    const owner = kind === "web" ? new WebSession({ id: `budget-schema-${kind}`, provider: "Fixture", model: model.name,
+      intensity: "High", cwd: home, messages: [] }, model) : new ChatScreen();
+    if (kind === "terminal") {
+      owner.app = { state: { selectedProvider: "Fixture", selectedModelName: model.name, selectedModelUrl: model.url,
+        selectedModelApiKey: model.api_key, selectedModelStreaming: true, selectedIntensity: "High", cursorOn: true }, render() {} };
+      owner.loadedCwd = home;
+      owner.onActivate();
+    } else owner.start();
+    owner.requestApproval = allowed;
+    try {
+      owner.liveSend(request);
+      await waitFor(() => !owner.busy && owner.taskRuntime?.snapshot().state !== "running");
+      assert.equal(sent, 3, JSON.stringify({ outcome: owner.taskRuntime.snapshot(), latest: owner.messages.at(-1) }));
+      assert.equal(owner.taskRuntime.snapshot().state, "completed");
+      assert.ok(owner.taskRuntime.tokensUsed < workingBudget);
+    } finally { if (kind === "terminal") owner.onDeactivate(); else owner.dispose(); }
+  }
+  console.log("ok budgets: both drivers keep all tool contracts when only compact schemas fit the working budget");
   console.log("TASK BUDGET TESTS PASSED");
 } finally {
   globalThis.fetch = originalFetch;
